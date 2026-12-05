@@ -27,6 +27,21 @@ Both of Isaac's clocks, the render frame counter and the gameplay tick, then adv
 they always did. That matters more than it sounds: roughly 52 places in the binary test the
 frame counter's parity, and several more read it modulo 4, modulo 30, or shifted right by one.
 
+After a stall - a room load, an alt-tab - the clock does not replay the updates it missed. The
+original game slows down under load rather than fast-forwarding, and replaying them back to back
+made the hitch after a room load look longer. A single late update is still caught up.
+
+### Room loads
+
+Entering a room makes the game ask, for every sprite and sound it loads, whether each installed
+mod overrides that file: one file-system query per mod, under `resources/` and
+`resources-dlc3/`, nearly all of them answered "no". With many mods that is thousands of queries
+per room and most of the hitch. The DLL answers them from memory instead: each folder is listed
+once per session, so "does this folder exist" and "is this file in it" cost one query per folder
+rather than one per file. The cache has no size limit, is shared by every thread, and covers both
+ways the game asks (`GetFileAttributesExW` and `_access`). Resources do not change while the game
+runs; a mod installed or removed meanwhile is picked up at the next start, as in the original game.
+
 ### Menus and room transitions
 
 Two more things move while the gameplay clock stands still, and both are plain engine fields the
@@ -121,19 +136,34 @@ pre-v0.10.0 behaviour. The log says which of the two you are getting.
 The DLL publishes these globals into the Lua state:
 
 ```lua
-HIGH_FPS_NATIVE        -- api version (3); present only while frames are actually being added
+HIGH_FPS_NATIVE        -- api version (4); present only while frames are actually being added
 HIGH_FPS_STATUS        -- "starting", "active" or "unsupported" (the DLL does not work with this
-                       -- game version, nothing was patched); absent on 0.13.0 and older
-HIGH_FPS_VERSION       -- release version, e.g. "0.15.0"; absent means 0.12.0 or older
+                       -- game version, nothing was patched)
+HIGH_FPS_VERSION       -- the upstream release this build is based on, e.g. "0.15.0"
 HIGH_FPS_RATE          -- frames per second measured over the last second
 HIGH_FPS_INTERMEDIATE  -- true while the frame being rendered is one vanilla never drew
+HIGH_FPS_SETTINGS      -- the stored player settings, "MaxFps=280;Vrr=1;ShowFps=0;LuaOverlay=1;
+                       -- LuaOverlayNow=1" (LuaOverlayNow: whether the overlay runs right now)
+HIGH_FPS_MAXFPS_APPLIED -- the frame cap in force, 0 = none
 ```
 
 `HIGH_FPS_NATIVE` is the one to test if you want to know whether high-FPS rendering is on.
 `HIGH_FPS_STATUS` and `HIGH_FPS_VERSION` are also there when the DLL is loaded but idle.
-
 Read them per frame rather than once at load, since they appear on the first dispatch and that
 can land after mods have finished loading.
+
+Two globals go the other way:
+
+```lua
+HIGH_FPS_MAXFPS = 60   -- a temporary frame cap (0 = none, otherwise 30-1000); not saved.
+                       -- Set it back to nil to return to the player's limit.
+HIGH_FPS_SET = "MaxFps=144;Vrr=1;"   -- change and save player settings (MaxFps, Vrr,
+                       -- ShowFps, LuaOverlay); the DLL applies it and sets it back to nil
+```
+
+Both are read about once per 60 Hz frame. The settings page uses `HIGH_FPS_MAXFPS` to hold the
+game at 60 while a mod menu is open, and `HIGH_FPS_SET` for everything on the page. VRR applies
+to either cap. All of these are read and written raw, so a metatable on `_G` is not involved.
 
 Counting `MC_POST_RENDER` to work out the frame rate does not work here: that callback is
 deliberately held at 60 no matter how fast the game renders. `HIGH_FPS_RATE` exists because a
@@ -146,7 +176,29 @@ The DLL already does this for the two input edge functions: `Input.IsActionTrigg
 `Input.IsButtonTriggered` answer `false` on intermediate frames, because the engine polls input
 60 times a second and a press it reported on the real frame would otherwise be reported again
 on every frame rendered before the next poll. Held state (`IsActionPressed`,
-`IsButtonPressed`) is untouched. `InputEdgeGate = 0` in the ini turns this off.
+`IsButtonPressed`) is untouched.
+
+## Developer switches
+
+Besides the four player settings, `isaac-highfps.ini` next to the DLL accepts these keys in
+its `[highfps]` section. None of them is meant for players; they exist to narrow a problem
+down. Defaults in brackets.
+
+| Key | What it does |
+|---|---|
+| `Enabled` [1] | 0 loads the DLL but changes nothing |
+| `Interpolate` [1] | 0 uncaps the frame rate without in-between positions |
+| `LuaVanillaCadence` [1] | 0 runs mod render callbacks on every frame |
+| `SubpixelSprites` [1] | 0 keeps the renderer's pixel snapping |
+| `InputEdgeGate` [1] | 0 leaves `IsActionTriggered`/`IsButtonTriggered` alone |
+| `RayCadence` [1] | 0 lets the stage light rays pulse at the display rate |
+| `SceneMotion` [1] | 0 leaves the room slide and the menu camera at engine cadence |
+| `CacheFileProbes` [1] | 0 sends every resource lookup to the file system |
+| `Log` [1] | 0 writes no log |
+| `Profile` [0] | 1 samples the game thread and dumps the hottest addresses after each hitch |
+| `Diag` [0] | 1 dumps per-frame render state into the log; writes a lot |
+| `UseSignatures` [0] | 1 finds addresses by signature on a known build too, and compares |
+| `PretendUnsupported` [0] | 1 behaves as on an unsupported game version |
 
 ## Game versions
 
@@ -166,7 +218,7 @@ counters) nothing is patched and `HIGH_FPS_STATUS` reads "unsupported". Without 
 group the mod runs with the overlay off. Without the group for the room slide or the one for the
 stage light rays, only that feature is off. The log names every signature that did not resolve.
 
-The REPENTOGON copy always uses its built-in set. `UseSignatures = 1` in the ini forces the
+The REPENTOGON copy always uses its built-in set. The `UseSignatures` switch forces the
 lookup on a known Steam build and logs how the result compares with the built-in set.
 
 ## Safety

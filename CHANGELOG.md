@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.0.0
+
+The first release with this fork's own version number. It is based on upstream v0.15.0 and
+publishes that as `HIGH_FPS_VERSION`, so the original Workshop companion keeps recognising it.
+
+**Settings are in the game.** The Workshop item "High FPS - Settings" is the settings page in
+Mod Config Menu: FPS limit, G-Sync / FreeSync / VRR, FPS counter and mod graphics (smooth or
+compatible). The DLL stores them in `isaac-highfps.ini` itself, the same for every save slot,
+and they apply from the start of the game. The ini no longer ships and nobody has to edit it;
+the other keys it accepts are developer switches (see docs/HOW-IT-WORKS.md). The FPS counter is
+drawn by the settings page now, not by the DLL. VRR moved into the DLL: with it on, every cap,
+including a mod's `HIGH_FPS_MAXFPS`, sits 3 frames under the limit. API version 4 adds
+`HIGH_FPS_SETTINGS` and `HIGH_FPS_SET`.
+
+**Shorter hitches when entering a room.** The file cache used fixed tables that silently dropped
+entries once full; with a large mod list, folders that did not fit were checked, or listed, again
+on every lookup beneath them, which made a room load slower than without the cache. The cache is
+now unbounded, thread-safe, lists each folder once per session with a single query, and also
+answers `_access`, whose own cache never hit. After a stall shorter than 0.25 s the logic clock
+used to replay up to 15 missed updates back to back, which made the hitch look longer; it no
+longer does.
+
+**Fixed**
+- Text drawn by mods (Mod Config Menu and similar menus) was see-through with the overlay on.
+- Mod Config Menu and Dead Sea Scrolls menus (Reworked Foes and others) scrolled several entries
+  per key press at high frame rates: the settings page holds the game at 60 while one is open.
+- A thread stopped inside an instruction the DLL was about to rewrite could crash on startup.
+- Dragging the window border allocated a new overlay surface for every size it passed through.
+- A mod that makes `_G` strict could make the DLL's global lookups raise outside a pcall.
+- The profiler mixed samples from earlier updates into a hitch's dump and logged the wrong
+  update time.
+
+**Cleaned up:** one import-table walker instead of four, a single clamp helper, the per-second
+probe logging, an unused parameter. The download contains the DLL, the alternative-name DLL, the
+README and the licence.
+
 ## v0.15.0-mcm.3 (fork)
 
 **Text drawn by mods is no longer see-through with `LuaOverlay = 1`.** Clearing the mod layer

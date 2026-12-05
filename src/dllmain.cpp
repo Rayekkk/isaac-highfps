@@ -14,6 +14,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 #include "offsets.h"
 #include "version.h"
 
@@ -38,13 +41,16 @@ HMODULE g_self = nullptr;
 struct Config {
     bool enabled = true;
     bool interpolate = true;
-    int  maxFps = 0;        // 0 = as fast as the display allows
+    int  maxFps = 0;        // cap in force right now: limit or a mod's override, VRR applied
+    int  limit = 0;         // the player's FPS limit (menu / MaxFps key), 0 = none
+    bool vrr = false;       // G-Sync/FreeSync/VRR: stay a few frames under the limit
     bool log = true;
     bool profile = false;   // sampling profiler; costs real time, for diagnosis only
     bool diag = false;      // per-frame render-state dump; costs log I/O, for diagnosis only
     bool cacheFileProbes = true;
     bool luaVanillaCadence = true;   // pin mod callbacks to the vanilla 60 Hz
     bool luaOverlay = true;          // and composite what they draw onto every frame
+    bool savedLuaOverlay = true;     // LuaOverlay as stored; the menu's change applies next start
     bool subpixelSprites = true;     // neutralise the renderer's RT-pixel snapping
     bool inputEdgeGate = true;       // report an input edge once per poll, not once per frame
     bool rayCadence = true;          // keep the stage light rays' glimmer at its 60 Hz pace
@@ -54,22 +60,54 @@ struct Config {
     bool useSignatures = false;
 } g_cfg;
 
+// Player settings live in isaac-highfps.ini next to the DLL. The in-game menu (the Workshop
+// item) changes them and the DLL writes the file, so nobody has to edit it. Only MaxFps,
+// Vrr, ShowFps and LuaOverlay are player settings; every other key is a developer switch.
+char g_cfgPath[MAX_PATH] = "";
+
+constexpr int kMinFps = 30, kMaxFps = 1000, kVrrMargin = 3;
+
+int ClampFps(long v) {
+    if (v <= 0) return 0;
+    return v < kMinFps ? kMinFps : v > kMaxFps ? kMaxFps : int(v);
+}
+
+// The cap the limiter enforces for a limit. With VRR it sits a few frames under the limit,
+// so frame-time jitter never pushes the game past the monitor's variable refresh range.
+int CapFor(int limit) {
+    if (limit <= 0) return 0;
+    if (!g_cfg.vrr) return limit;
+    return limit - kVrrMargin < kMinFps ? kMinFps : limit - kVrrMargin;
+}
+
+void SaveSetting(const char* key, int value) {
+    if (!g_cfgPath[0]) return;
+    char v[16];
+    _snprintf(v, sizeof v, "%d", value);
+    v[sizeof v - 1] = 0;
+    if (!WritePrivateProfileStringA("highfps", key, v, g_cfgPath))
+        Log("[warn] could not save %s to %s (error %lu)", key, g_cfgPath, GetLastError());
+}
+
 void LoadConfig() {
     char path[MAX_PATH];
     if (!GetModuleFileNameA(g_self, path, MAX_PATH)) return;
     if (char* slash = strrchr(path, '\\')) slash[1] = 0;
     strcat(path, "isaac-highfps.ini");
+    strcpy(g_cfgPath, path);
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;   // defaults are fine
 
     g_cfg.enabled     = GetPrivateProfileIntA("highfps", "Enabled", 1, path) != 0;
     g_cfg.interpolate = GetPrivateProfileIntA("highfps", "Interpolate", 1, path) != 0;
-    g_cfg.maxFps      = GetPrivateProfileIntA("highfps", "MaxFps", 0, path);
+    g_cfg.limit       = ClampFps(GetPrivateProfileIntA("highfps", "MaxFps", 0, path));
+    g_cfg.vrr         = GetPrivateProfileIntA("highfps", "Vrr", 0, path) != 0;
     g_cfg.log         = GetPrivateProfileIntA("highfps", "Log", 1, path) != 0;
     g_cfg.profile     = GetPrivateProfileIntA("highfps", "Profile", 0, path) != 0;
     g_cfg.diag        = GetPrivateProfileIntA("highfps", "Diag", 0, path) != 0;
     g_cfg.cacheFileProbes = GetPrivateProfileIntA("highfps", "CacheFileProbes", 1, path) != 0;
     g_cfg.luaVanillaCadence = GetPrivateProfileIntA("highfps", "LuaVanillaCadence", 1, path) != 0;
     g_cfg.luaOverlay        = GetPrivateProfileIntA("highfps", "LuaOverlay", 1, path) != 0;
+    g_cfg.savedLuaOverlay   = g_cfg.luaOverlay;
     g_cfg.subpixelSprites   = GetPrivateProfileIntA("highfps", "SubpixelSprites", 1, path) != 0;
     g_cfg.inputEdgeGate     = GetPrivateProfileIntA("highfps", "InputEdgeGate", 1, path) != 0;
     g_cfg.rayCadence        = GetPrivateProfileIntA("highfps", "RayCadence", 1, path) != 0;
@@ -77,6 +115,7 @@ void LoadConfig() {
     g_cfg.showFps           = GetPrivateProfileIntA("highfps", "ShowFps", 0, path) != 0;
     g_cfg.pretendUnsupported = GetPrivateProfileIntA("highfps", "PretendUnsupported", 0, path) != 0;
     g_cfg.useSignatures     = GetPrivateProfileIntA("highfps", "UseSignatures", 0, path) != 0;
+    g_cfg.maxFps = CapFor(g_cfg.limit);
 }
 
 inline uint8_t* Addr(uintptr_t staticVa) {
@@ -136,7 +175,7 @@ constexpr int kMaxFrozen = 128;
 HANDLE g_frozen[kMaxFrozen];
 int    g_frozenCount = 0;
 
-void FreezeOtherThreads() {
+void FreezeOtherThreads(const uint8_t* lo, size_t n) {
     g_frozenCount = 0;
     const DWORD me  = GetCurrentThreadId();
     const DWORD pid = GetCurrentProcessId();
@@ -148,11 +187,21 @@ void FreezeOtherThreads() {
             if (te.th32OwnerProcessID != pid || te.th32ThreadID == me) continue;
             HANDLE th = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
             if (!th) continue;
-            if (SuspendThread(th) == (DWORD)-1) { CloseHandle(th); continue; }
-            // SuspendThread is asynchronous; a register read forces it to have actually
-            // stopped before we touch the code it might be sitting in.
-            CONTEXT ctx; ctx.ContextFlags = CONTEXT_CONTROL;
-            GetThreadContext(th, &ctx);
+            bool frozen = false;
+            for (int attempt = 0; attempt < 50; ++attempt) {
+                if (SuspendThread(th) == (DWORD)-1) break;
+                // SuspendThread is asynchronous; a register read forces it to have actually
+                // stopped before we touch the code it might be sitting in.
+                CONTEXT ctx; ctx.ContextFlags = CONTEXT_CONTROL;
+                const bool read = GetThreadContext(th, &ctx) != 0;
+                // Stopped part-way into the bytes we are about to rewrite, it would resume in
+                // the middle of the new instruction. Let it run past them and stop it again.
+                const bool inside = read && ctx.Eip > uintptr_t(lo) && ctx.Eip < uintptr_t(lo) + n;
+                if (!inside || attempt == 49) { frozen = true; break; }
+                ResumeThread(th);
+                Sleep(0);
+            }
+            if (!frozen) { CloseHandle(th); continue; }
             if (g_frozenCount < kMaxFrozen) g_frozen[g_frozenCount++] = th;
             else { ResumeThread(th); CloseHandle(th); }
         } while (Thread32Next(snap, &te));
@@ -176,7 +225,7 @@ bool Poke(uintptr_t va, const uint8_t* bytes, size_t n) {
     // freeze wraps only the raw write and the icache flush, neither of which needs a lock
     // a suspended thread could be holding.
     if (!VirtualProtect(p, n, PAGE_EXECUTE_READWRITE, &old)) return false;
-    FreezeOtherThreads();
+    FreezeOtherThreads(p, n);
     memcpy(p, bytes, n);
     FlushInstructionCache(GetCurrentProcess(), p, n);
     ThawOtherThreads();
@@ -206,6 +255,8 @@ double Now() {
 constexpr double kWrapperPeriod = 1.0 / 60.0;
 constexpr double kTickPeriod    = 1.0 / 30.0;
 
+inline float Clamp01(double a) { return float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)); }
+
 double g_nextWrapper = 0.0;
 double g_lastWrapperTime = 0.0, g_lastTickTime = 0.0;
 bool g_previewEnabled = false;
@@ -233,13 +284,8 @@ bool g_overlayFailed = false;
 void PrepareOverlay();
 volatile LONG g_dirShortcuts = 0;   // probes answered by the missing-directory shortcut
 volatile LONG g_listShortcuts = 0;  // probes answered from a cached directory listing
-
-// Cached negatives are retired wholesale by bumping a generation counter. The game does
-// not create files under resources/ or mods/ while running, but "does not" is not
-// "cannot", and an unbounded cache turns any surprise into a permanent one.
-volatile LONG g_probeGen = 1;
-double g_probeGenAt = 0.0;
-constexpr double kProbeGenSeconds = 5.0;
+volatile LONG g_dirListings = 0;    // folders the cache listed: its own kernel calls
+volatile LONG g_probesLogged = 0;   // the first few kernel probes of a session are logged
 
 uint32_t FrameCounter() {
     uintptr_t mgr = *reinterpret_cast<uintptr_t*>(Addr(isaac::kGManagerPtr));
@@ -468,7 +514,7 @@ void SampleCamera() {
 // to (held screen position - SNAPPED player term): staircase and ramp step in the same
 // instant, the sum is exact, and the background inherits a scroll in whole RT pixels - the
 // finest motion the snapped world can show anyway.
-void PreviewCamera(float /*unused*/) {
+void PreviewCamera() {
     if (!g_cam.valid) return;
     float* c = CamField();
     if (!c) return;
@@ -617,8 +663,7 @@ void PreviewTransition() {
     if (!g_trans.valid) return;
     uint8_t* rt = RoomTransitionObj();
     if (!rt || !TransitionDrawn(rt)) return;
-    const double a = (Now() - g_transStepAt) / kTickPeriod;
-    const float tickAlpha = float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
+    const float tickAlpha = Clamp01((Now() - g_transStepAt) / kTickPeriod);
     *reinterpret_cast<float*>(rt + isaac::kRtProgress) =
         g_trans.prev[0] + tickAlpha * (g_trans.cur[0] - g_trans.prev[0]);
     g_trans.applied = true;
@@ -738,7 +783,7 @@ void PreviewPass(float worldAlpha, float playerAlpha) {
     // The scroll offset rides the player's timeline (extrapolated), so it is advanced on
     // real frames too: the drawn frame has to follow the same rule as the intermediate
     // ones, or the locked player would step once per 60 Hz refresh.
-    PreviewCamera(playerAlpha);
+    PreviewCamera();
 
     // The slide follows its own step clock, the menu camera the 60 Hz frame. The frame alpha
     // is computed here rather than taken from playerAlpha, which is deliberately zero while
@@ -794,6 +839,7 @@ struct Profile {
 } g_prof;
 
 double g_prevEntry = 0.0;
+double g_lastUpd = 0.0;   // the engine update that ran last, for the hitch line
 constexpr double kLongFrame = 0.020;   // 20 ms: a visible hitch at any refresh rate
 
 // ------------------------------------------------- sampling profiler
@@ -811,7 +857,6 @@ DWORD g_gameThreadId = 0;
 constexpr uint32_t kSampleSlots = 8192;
 struct Sample { uint32_t addr; uint32_t count; };
 Sample g_samples[kSampleSlots] = {};
-volatile LONG g_sampleTotal = 0;
 
 // Full addresses, not RVAs into the exe. A stall on a machine that is barely working is
 // most likely spent *waiting* - file reads, heap growth, a lock - and all of that lives in
@@ -861,7 +906,6 @@ DWORD WINAPI SamplerThread(LPVOID) {
             ctx.ContextFlags = CONTEXT_CONTROL;
             if (GetThreadContext(th, &ctx) && ctx.Eip) RecordSample(uint32_t(ctx.Eip));
             ResumeThread(th);
-            InterlockedIncrement(&g_sampleTotal);
         }
         Sleep(1);
     }
@@ -917,7 +961,6 @@ void DumpSamples(double updateMs) {
         DescribeAddress(top[k].addr, desc, sizeof desc);
         Log("     %5u  %5.1f%%  %s", top[k].count, 100.0 * top[k].count / total, desc);
     }
-    memset(g_samples, 0, sizeof g_samples);
 }
 
 uint32_t EntityCount() {
@@ -974,7 +1017,7 @@ int __cdecl HookedUpdateWrapper() {
             ++g_prof.longFrames;
             // A hitch is worth naming individually - this is what room entry looks like.
             Log("[hitch] %.1f ms  (last engine update %.1f ms, our passes %.2f ms, %u entities)",
-                iter * 1000.0, g_prof.updMax * 1000.0, g_prof.ourMax * 1000.0, EntityCount());
+                iter * 1000.0, g_lastUpd * 1000.0, g_prof.ourMax * 1000.0, EntityCount());
         }
         ++g_prof.iters;
     }
@@ -995,10 +1038,10 @@ int __cdecl HookedUpdateWrapper() {
         const LONG misses = InterlockedExchange(&g_probeMisses, 0);
         if (hits || misses)
             Log("[files] %ld answered without a syscall (%ld missing dir, %ld from listing), "
-                "%ld went to the kernel (%.0f%% saved)",
+                "%ld went to the kernel (%.0f%% saved), %ld folders listed",
                 hits, InterlockedExchange(&g_dirShortcuts, 0),
                 InterlockedExchange(&g_listShortcuts, 0), misses,
-                100.0 * hits / (hits + misses));
+                100.0 * hits / (hits + misses), InterlockedExchange(&g_dirListings, 0));
 
         const LONG luaSup = InterlockedExchange(&g_luaSuppressed, 0);
         const LONG ovScopes = InterlockedExchange(&g_overlayScopes, 0);
@@ -1036,14 +1079,6 @@ int __cdecl HookedUpdateWrapper() {
         g_loopFrames = g_wrapperCalls = 0;
         g_prof = Profile{};
         g_statWindow = now;
-
-        // Retire the cached negatives every few seconds. Load bursts finish inside a
-        // second, so the win is already banked by the time an entry expires, and nothing
-        // we cached can outlive its usefulness by more than kProbeGenSeconds.
-        if (now - g_probeGenAt >= kProbeGenSeconds) {
-            InterlockedIncrement(&g_probeGen);
-            g_probeGenAt = now;
-        }
     }
 
     if (now < g_nextWrapper) {
@@ -1053,12 +1088,8 @@ int __cdecl HookedUpdateWrapper() {
         // Intermediate frame: no logic runs, but we can still show a state the engine
         // never draws — provided the world is actually moving.
         if (g_previewEnabled) {
-            // Never extrapolate past the tick we are waiting for. A late tick would
+            // Never extrapolate past the tick we are waiting for (Clamp01): a late tick would
             // otherwise send everything shooting ahead of where it is about to be.
-            auto frac = [](double elapsed, double period) {
-                const double a = elapsed / period;
-                return float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
-            };
             // No rollback needed here: the preview recomputes from the backup, which
             // still holds the authoritative position.
             // Interpolation is safe even when nothing is moving: with prev == cur the
@@ -1066,8 +1097,8 @@ int __cdecl HookedUpdateWrapper() {
             // player is predicted from velocity, and a frozen world keeps stale velocity
             // around — so his prediction, and only his, is switched off there.
             __try {
-                PreviewPass(frac(now - g_lastTickTime, kTickPeriod),
-                            g_worldAdvancing ? frac(now - g_lastWrapperTime, kWrapperPeriod)
+                PreviewPass(Clamp01((now - g_lastTickTime) / kTickPeriod),
+                            g_worldAdvancing ? Clamp01((now - g_lastWrapperTime) / kWrapperPeriod)
                                              : 0.0f);
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 g_previewEnabled = false;
@@ -1078,14 +1109,9 @@ int __cdecl HookedUpdateWrapper() {
             g_prof.ourSum += ours;
             if (ours > g_prof.ourMax) g_prof.ourMax = ours;
         }
-        if (g_cfg.diag) {
-            auto frac = [](double e, double p) {
-                const double a = e / p;
-                return float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a));
-            };
-            DiagDump(false, frac(now - g_lastTickTime, kTickPeriod),
-                     frac(now - g_lastWrapperTime, kWrapperPeriod));
-        }
+        if (g_cfg.diag)
+            DiagDump(false, Clamp01((now - g_lastTickTime) / kTickPeriod),
+                     Clamp01((now - g_lastWrapperTime) / kWrapperPeriod));
         // The render that follows shows the mod layer from the last real frame. Nothing
         // to clear and nothing for Lua to add, so the flag only matters to the compositor.
         g_inRenderPhase = 1;
@@ -1098,8 +1124,10 @@ int __cdecl HookedUpdateWrapper() {
     g_luaFrameIntermediate = 0;
 
     g_nextWrapper += kWrapperPeriod;
-    // After a stall (loading, alt-tab) do not try to replay the missed ticks.
-    if (now - g_nextWrapper > 0.25) g_nextWrapper = now + kWrapperPeriod;
+    // After a stall (a room load, alt-tab) do not replay the missed ticks: vanilla slows
+    // down under load rather than fast-forwarding, and a burst of back-to-back updates made
+    // the hitch after a room load look longer. One late tick is still caught up.
+    if (now - g_nextWrapper > 2.0 * kWrapperPeriod) g_nextWrapper = now + kWrapperPeriod;
 
     // Hand the engine authoritative positions, always. It only rolls previews back on
     // the logic phase (0x9551D8); on the interpolation phase it goes straight to the
@@ -1138,10 +1166,12 @@ int __cdecl HookedUpdateWrapper() {
     if (ents > g_prof.entPeak && ents < 8192) g_prof.entPeak = ents;
 
     const double updStart = Now();
-    if (g_cfg.profile) InterlockedExchange(&g_inUpdate, 1);
+    // Samples belong to one update: a dump after a hitch must show that update alone.
+    if (g_cfg.profile) { memset(g_samples, 0, sizeof g_samples); InterlockedExchange(&g_inUpdate, 1); }
     const int result = g_wrapperTrampoline();
     if (g_cfg.profile) InterlockedExchange(&g_inUpdate, 0);
     const double upd = Now() - updStart;
+    g_lastUpd = upd;
     if (g_cfg.profile && upd > kLongFrame) DumpSamples(upd * 1000.0);
     g_prof.updSum += upd;
     ++g_prof.updates;
@@ -1172,8 +1202,7 @@ int __cdecl HookedUpdateWrapper() {
             // intermediate ones. Left alone it would show the engine's own half-step
             // extrapolation - one frame in three drawn by a different rule, which reads
             // as a hitch twice per tick.
-            const double a = (now - g_lastTickTime) / kTickPeriod;
-            PreviewPass(float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)), 0.0f);
+            PreviewPass(Clamp01((now - g_lastTickTime) / kTickPeriod), 0.0f);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
             g_previewEnabled = false;
             Log("[warn] track sampling faulted - intermediate frames disabled");
@@ -1183,10 +1212,7 @@ int __cdecl HookedUpdateWrapper() {
         if (ours > g_prof.ourMax) g_prof.ourMax = ours;
     }
 
-    if (g_cfg.diag) {
-        const double a = (now - g_lastTickTime) / kTickPeriod;
-        DiagDump(true, float(a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a)), 0.0f);
-    }
+    if (g_cfg.diag) DiagDump(true, Clamp01((now - g_lastTickTime) / kTickPeriod), 0.0f);
 
     // A real frame: the render that follows is the one Lua is allowed to draw in, so the
     // layer it draws into has to exist by the time we get there.
@@ -1451,7 +1477,8 @@ int InstallSubpixel() {
     DWORD old = 0;
     uint8_t* base = reinterpret_cast<uint8_t*>(textBegin);
     if (!VirtualProtect(base, len, PAGE_EXECUTE_READWRITE, &old)) return 0;
-    FreezeOtherThreads();
+    // Only call operands change here; no thread can be stopped inside one, so no range.
+    FreezeOtherThreads(nullptr, 0);
     for (int k = 0; k < patched; ++k) {
         *reinterpret_cast<int32_t*>(g_snapSites[k] + 1) = static_cast<int32_t>(
             reinterpret_cast<uintptr_t>(&SnapIdentityFloor) - (g_snapSites[k] + 5));
@@ -1548,173 +1575,86 @@ GetFileAttrExW_t g_realGetFileAttrExW = nullptr;
 // mods/<X>/resources/sfx/ does not exist, then no file beneath it can, and most mods have
 // no sfx/ and no resources-dlc3/ at all. One directory probe therefore answers thousands
 // of file probes.
-struct DirEntry { uint32_t hash; BOOL exists; };
-constexpr uint32_t kDirSlots = 4096;
-DirEntry g_dirs[kDirSlots] = {};
+// Every table below is unbounded and sits behind one lock. The first version used fixed
+// tables that silently dropped entries once full, and a folder that could not be remembered
+// was then probed - or listed - again on every file probe beneath it: more kernel calls than
+// no cache at all, with a large mod list. GetFileAttributesExW is hooked in every module, so
+// any thread can arrive here.
+SRWLOCK g_fileLock = SRWLOCK_INIT;
+enum DirState : uint8_t { kDirUnknown = 0, kDirMissing = 1, kDirListed = 2, kDirUnlisted = 3 };
+std::unordered_map<uint64_t, uint8_t> g_dirs;      // parent folder -> DirState
+std::unordered_set<uint64_t> g_knownFiles;         // every name seen in a listed folder
 
-// Hash the parent directory of a path, i.e. everything before the last separator.
-template <typename CH>
-uint32_t HashParentDir(const CH* path, bool* hasParent) {
-    const CH* lastSep = nullptr;
-    for (const CH* p = path; *p; ++p)
-        if (*p == CH('\\') || *p == CH('/')) lastSep = p;
-    *hasParent = lastSep != nullptr;
-    if (!lastSep) return 0;
+constexpr uint64_t kFnvBasis = 14695981039346656037ull;
 
-    uint32_t h = 2166136261u;
-    for (const CH* p = path; p < lastSep; ++p) {
-        CH c = *p;
-        if (c >= CH('A') && c <= CH('Z')) c += 32;
-        if (c == CH('/')) c = CH('\\');
-        h = (h ^ uint32_t(uint8_t(c))) * 16777619u;
-    }
-    return h ? h : 1;
-}
-
-// Returns true when the parent directory is known not to exist.
-bool ParentDirKnownMissing(uint32_t h) {
-    uint32_t i = h & (kDirSlots - 1);
-    for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kDirSlots - 1)) {
-        if (g_dirs[i].hash == h) return !g_dirs[i].exists;
-        if (g_dirs[i].hash == 0) return false;
-    }
-    return false;
-}
-
-bool ParentDirKnown(uint32_t h) {
-    uint32_t i = h & (kDirSlots - 1);
-    for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kDirSlots - 1)) {
-        if (g_dirs[i].hash == h) return true;
-        if (g_dirs[i].hash == 0) return false;
-    }
-    return false;
-}
-
-void RememberDir(uint32_t h, BOOL exists) {
-    uint32_t i = h & (kDirSlots - 1);
-    for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kDirSlots - 1)) {
-        if (g_dirs[i].hash == 0 || g_dirs[i].hash == h) {
-            g_dirs[i].hash = h;
-            g_dirs[i].exists = exists;
-            return;
-        }
-    }
-}
-
-// Probe the parent directory once, wide path. Cheap: it happens at most once per folder.
-void LearnParentDirW(const wchar_t* path, uint32_t h) {
-    const wchar_t* lastSep = nullptr;
-    for (const wchar_t* p = path; *p; ++p)
-        if (*p == L'\\' || *p == L'/') lastSep = p;
-    if (!lastSep) return;
-    size_t len = size_t(lastSep - path);
-    if (len == 0 || len >= MAX_PATH) return;
-
-    wchar_t dir[MAX_PATH];
-    memcpy(dir, path, len * sizeof(wchar_t));
-    dir[len] = 0;
-
-    WIN32_FILE_ATTRIBUTE_DATA d = {};
-    const BOOL ok = g_realGetFileAttrExW(dir, GetFileExInfoStandard, &d);
-    RememberDir(h, ok && (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
-}
-
-uint32_t HashPathW(const wchar_t* s) {
-    uint32_t h = 2166136261u;
-    for (; *s; ++s) {
-        wchar_t c = *s;
+// 64-bit FNV-1a, case-folded, '/' read as '\'. 64 bits so that a collision - which would
+// report an existing file as missing, a silently absent sprite - is out of reach.
+uint64_t HashMoreW(uint64_t h, const wchar_t* s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        wchar_t c = s[i];
         if (c >= L'A' && c <= L'Z') c += 32;
         if (c == L'/') c = L'\\';
-        h = (h ^ uint32_t(c)) * 16777619u;
+        h = (h ^ uint64_t(c)) * 1099511628211ull;
     }
-    return h ? h : 1;
+    return h;
 }
 
-// The directory shortcut answers ~45% of probes. The rest ask about files inside folders
-// that DO exist, and for those the only way to avoid a syscall each is to read the folder
-// once and answer from the listing. Resources do not appear while the game runs, so a
-// listing stays valid for the session.
-constexpr uint32_t kListedSlots = 2048;
-constexpr uint32_t kFileSlots   = 262144;   // hashes only, 1 MB
-uint32_t g_listedDirs[kListedSlots] = {};
-uint32_t g_knownFiles[kFileSlots] = {};
-
-bool SetHas(uint32_t* table, uint32_t slots, uint32_t h) {
-    uint32_t i = h & (slots - 1);
-    for (uint32_t probe = 0; probe < 12; ++probe, i = (i + 1) & (slots - 1)) {
-        if (table[i] == h) return true;
-        if (table[i] == 0) return false;
-    }
-    return false;
-}
-
-void SetAdd(uint32_t* table, uint32_t slots, uint32_t h) {
-    uint32_t i = h & (slots - 1);
-    for (uint32_t probe = 0; probe < 12; ++probe, i = (i + 1) & (slots - 1)) {
-        if (table[i] == 0 || table[i] == h) { table[i] = h; return; }
-    }
-}
-
-// Enumerate one directory and remember every name in it. Returns false if the folder is
-// implausibly large, in which case we simply keep asking the kernel for it.
-bool ListDirectoryW(const wchar_t* path, uint32_t dirHash) {
+// Length of the parent folder part of a path, 0 if there is none.
+size_t ParentLen(const wchar_t* path) {
     const wchar_t* lastSep = nullptr;
     for (const wchar_t* p = path; *p; ++p)
         if (*p == L'\\' || *p == L'/') lastSep = p;
-    if (!lastSep) return false;
-    size_t len = size_t(lastSep - path);
-    if (len == 0 || len + 3 >= MAX_PATH) return false;
+    return lastSep ? size_t(lastSep - path) : 0;
+}
 
-    wchar_t pattern[MAX_PATH];
-    memcpy(pattern, path, len * sizeof(wchar_t));
-    pattern[len] = L'\\'; pattern[len + 1] = L'*'; pattern[len + 2] = 0;
+uint8_t LookupDir(uint64_t dh) {
+    AcquireSRWLockShared(&g_fileLock);
+    const auto it = g_dirs.find(dh);
+    const uint8_t st = it == g_dirs.end() ? kDirUnknown : it->second;
+    ReleaseSRWLockShared(&g_fileLock);
+    return st;
+}
 
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
+// One kernel call per folder for the whole session: listing it answers both "does the folder
+// exist" and "is this file in it". Resources do not appear while the game runs.
+uint8_t LearnDir(const wchar_t* path, size_t len, uint64_t dh) {
+    uint8_t st = kDirUnlisted;
+    std::vector<uint64_t> names;
+    if (len + 3 < MAX_PATH) {
+        wchar_t pattern[MAX_PATH];
+        memcpy(pattern, path, len * sizeof(wchar_t));
+        pattern[len] = L'\\'; pattern[len + 1] = L'*'; pattern[len + 2] = 0;
 
-    uint32_t count = 0;
-    do {
-        if (fd.cFileName[0] == L'.' &&
-            (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)))
-            continue;
-        wchar_t full[MAX_PATH];
-        memcpy(full, path, len * sizeof(wchar_t));
-        full[len] = L'\\';
-        size_t n = wcslen(fd.cFileName);
-        if (len + 1 + n >= MAX_PATH) continue;
-        memcpy(full + len + 1, fd.cFileName, (n + 1) * sizeof(wchar_t));
-        SetAdd(g_knownFiles, kFileSlots, HashPathW(full));
-        if (++count > 8192) { FindClose(h); return false; }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-
-    SetAdd(g_listedDirs, kListedSlots, dirHash);
-    return true;
+        InterlockedIncrement(&g_dirListings);
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileExW(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch,
+                                    nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (f == INVALID_HANDLE_VALUE) {
+            // Either error means nothing can be found under this folder.
+            const DWORD e = GetLastError();
+            if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) st = kDirMissing;
+        } else {
+            const uint64_t base = HashMoreW(dh, L"\\", 1);
+            st = kDirListed;
+            do {
+                const wchar_t* n = fd.cFileName;
+                if (n[0] == L'.' && (n[1] == 0 || (n[1] == L'.' && n[2] == 0))) continue;
+                names.push_back(HashMoreW(base, n, wcslen(n)));
+                // Implausibly large: keep asking the kernel, but remember that we gave up.
+                if (names.size() > 8192) { st = kDirUnlisted; names.clear(); break; }
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+    }
+    AcquireSRWLockExclusive(&g_fileLock);
+    g_dirs[dh] = st;
+    for (uint64_t n : names) g_knownFiles.insert(n);
+    ReleaseSRWLockExclusive(&g_fileLock);
+    return st;
 }
 
 using AccessFn = int(__cdecl*)(const char*, int);
 AccessFn g_realAccess = nullptr;
-
-constexpr uint32_t kProbeSlots = 16384;
-// Two independent hashes, not one. A single 32-bit key collides often enough across a few
-// thousand resource paths to matter, and a collision here does not cost performance - it
-// reports an existing file as missing, which surfaces as a silently absent sprite.
-struct Probe { uint32_t hash; uint32_t check; uint32_t stamp; };
-Probe g_probes[kProbeSlots] = {};
-
-void HashPathLower(const char* s, uint32_t* h1, uint32_t* h2) {
-    uint32_t a = 2166136261u, b = 2246822519u;
-    for (; *s; ++s) {
-        char c = *s;
-        if (c >= 'A' && c <= 'Z') c += 32;
-        if (c == '/') c = '\\';
-        a = (a ^ uint8_t(c)) * 16777619u;
-        b = (b + uint8_t(c)) * 2654435761u;
-    }
-    *h1 = a ? a : 1;
-    *h2 = b;
-}
 
 // The game's CRT is a different instance from ours, so assigning our own errno would be
 // invisible to it. Poke the one the caller actually reads.
@@ -1735,46 +1675,61 @@ bool Cacheable(const char* path) {
     return false;
 }
 
+BOOL WINAPI HookedGetFileAttrExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID out);
+
+// _access is answered by the same cache as GetFileAttributesExW below. It used to keep a
+// table of its own, which by its own measurement never hit: every path is asked once, and
+// only the folder cache can answer that. Write-access checks still go to the kernel.
 int __cdecl HookedAccess(const char* path, int mode) {
-    if (!path || !Cacheable(path)) return g_realAccess(path, mode);
+    if (!path || (mode & 2) || !Cacheable(path)) return g_realAccess(path, mode);
+    wchar_t wide[MAX_PATH];
+    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH)) return g_realAccess(path, mode);
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (HookedGetFileAttrExW(wide, GetFileExInfoStandard, &d)) return 0;
+    SetGameErrnoNoEnt();
+    return -1;
+}
 
-    uint32_t h, check;
-    HashPathLower(path, &h, &check);
-    const uint32_t gen = uint32_t(g_probeGen);
-
-    uint32_t i = h & (kProbeSlots - 1);
-    for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kProbeSlots - 1)) {
-        const Probe p = g_probes[i];        // one read, so a concurrent write cannot tear
-        if (p.hash == h && p.check == check && p.stamp == gen) {
-            InterlockedIncrement(&g_probeHits);
-            SetGameErrnoNoEnt();
-            return -1;                      // known-missing, no syscall
-        }
-        if (p.hash == 0) break;
-    }
-
-    const int result = g_realAccess(path, mode);
-    const LONG n = InterlockedIncrement(&g_probeMisses);
-    // Two cache attempts have now come back at 0%. Either these paths really are all
-    // distinct - in which case caching is simply the wrong idea and I should stop - or
-    // the table saturates. Sampling the actual strings is the only way to tell, so log a
-    // handful rather than guess a third time.
-    if (n <= 12 || (n % 20000) == 0)
-        Log("[probe#%ld] _access \"%s\" -> %s", n, path, result == 0 ? "exists" : "missing");
-    if (result != 0) {                      // remember misses only
-        i = h & (kProbeSlots - 1);
-        for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kProbeSlots - 1)) {
-            if (g_probes[i].hash == 0 || g_probes[i].stamp != gen) {
-                // Stamp last: until it matches the current generation the entry is not
-                // live, so a reader can never see a half-written key.
-                g_probes[i].hash = h;
-                g_probes[i].check = check;
-                g_probes[i].stamp = gen;
-                break;
-            }
+// Read the current value of one import slot without touching it. What sits in the slot
+// is the only truth about where a call through it goes: REPENTOGON, for one, rewrites
+// the game's whole Lua import table to point at its own Lua 5.4, and resolving the
+// "real" function from the original DLL's export table would then hand us a function
+// of the wrong Lua runtime.
+// Calls f(slot) for every import of funcName in the module at base, from dllName only, or
+// from any DLL when dllName is null. Every import-table walk in this file goes through here.
+template <typename F>
+void ForEachImport(uintptr_t base, const char* dllName, const char* funcName, F f) {
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+    for (auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + dir.VirtualAddress);
+         desc->Name; ++desc) {
+        if (dllName && _stricmp(reinterpret_cast<const char*>(base + desc->Name), dllName) != 0)
+            continue;
+        auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(
+            base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA32*>(base + desc->FirstThunk);
+        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
+            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
+            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + thunk->u1.AddressOfData);
+            if (strcmp(byName->Name, funcName) == 0) f(iat);
         }
     }
-    return result;
+}
+
+IMAGE_THUNK_DATA32* FirstImport(uintptr_t base, const char* dllName, const char* funcName) {
+    IMAGE_THUNK_DATA32* found = nullptr;
+    ForEachImport(base, dllName, funcName, [&](IMAGE_THUNK_DATA32* iat) { if (!found) found = iat; });
+    return found;
+}
+
+bool WriteImport(IMAGE_THUNK_DATA32* iat, void* replacement) {
+    DWORD old = 0;
+    if (!VirtualProtect(iat, sizeof *iat, PAGE_READWRITE, &old)) return false;
+    iat->u1.Function = reinterpret_cast<DWORD>(replacement);
+    VirtualProtect(iat, sizeof *iat, old, &old);
+    return true;
 }
 
 // Read the current value of one import slot without touching it. What sits in the slot
@@ -1783,57 +1738,16 @@ int __cdecl HookedAccess(const char* path, int mode) {
 // "real" function from the original DLL's export table would then hand us a function
 // of the wrong Lua runtime.
 void* ReadImport(const char* dllName, const char* funcName) {
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_base + dos->e_lfanew);
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return nullptr;
-
-    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(g_base + dir.VirtualAddress);
-    for (; desc->Name; ++desc) {
-        const char* mod = reinterpret_cast<const char*>(g_base + desc->Name);
-        if (_stricmp(mod, dllName) != 0) continue;
-        auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(
-            g_base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA32*>(g_base + desc->FirstThunk);
-        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
-            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
-            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(g_base + thunk->u1.AddressOfData);
-            if (strcmp(byName->Name, funcName) == 0)
-                return reinterpret_cast<void*>(iat->u1.Function);
-        }
-    }
-    return nullptr;
+    IMAGE_THUNK_DATA32* iat = FirstImport(g_base, dllName, funcName);
+    return iat ? reinterpret_cast<void*>(iat->u1.Function) : nullptr;
 }
 
-// Swap one entry in the import table. Returns the original.
+// Swap one entry in the game's import table. Returns the original.
 void* HookImport(const char* dllName, const char* funcName, void* replacement) {
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_base + dos->e_lfanew);
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return nullptr;
-
-    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(g_base + dir.VirtualAddress);
-    for (; desc->Name; ++desc) {
-        const char* mod = reinterpret_cast<const char*>(g_base + desc->Name);
-        if (_stricmp(mod, dllName) != 0) continue;
-
-        auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(
-            g_base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA32*>(g_base + desc->FirstThunk);
-        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
-            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
-            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(g_base + thunk->u1.AddressOfData);
-            if (strcmp(byName->Name, funcName) != 0) continue;
-
-            void* original = reinterpret_cast<void*>(iat->u1.Function);
-            DWORD old = 0;
-            if (!VirtualProtect(iat, sizeof *iat, PAGE_READWRITE, &old)) return nullptr;
-            iat->u1.Function = reinterpret_cast<DWORD>(replacement);
-            VirtualProtect(iat, sizeof *iat, old, &old);
-            return original;
-        }
-    }
-    return nullptr;
+    IMAGE_THUNK_DATA32* iat = FirstImport(g_base, dllName, funcName);
+    if (!iat) return nullptr;
+    void* original = reinterpret_cast<void*>(iat->u1.Function);
+    return WriteImport(iat, replacement) ? original : nullptr;
 }
 
 // The measurement said _access was the wrong door: 76k calls, zero repeats, while
@@ -1843,12 +1757,10 @@ void* HookImport(const char* dllName, const char* funcName, void* replacement) {
 // module's import table, not just the game's.
 
 struct AttrEntry {
-    uint32_t hash;
     BOOL ok;
     WIN32_FILE_ATTRIBUTE_DATA data;
 };
-constexpr uint32_t kAttrSlots = 32768;
-AttrEntry g_attrs[kAttrSlots] = {};
+std::unordered_map<uint64_t, AttrEntry> g_attrs;   // under g_fileLock
 
 bool CacheableW(const wchar_t* p) {
     for (; *p; ++p)
@@ -1861,56 +1773,56 @@ BOOL WINAPI HookedGetFileAttrExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPV
     if (!path || level != GetFileExInfoStandard || !CacheableW(path))
         return g_realGetFileAttrExW(path, level, out);
 
-    // Directory shortcut first: if the containing folder does not exist, neither does
-    // the file, and we can answer without touching the kernel at all.
-    bool hasParent = false;
-    const uint32_t dh = HashParentDir(path, &hasParent);
-    if (hasParent) {
-        if (!ParentDirKnown(dh)) LearnParentDirW(path, dh);
-        if (ParentDirKnownMissing(dh)) {
+    const uint64_t h = HashMoreW(kFnvBasis, path, wcslen(path));
+
+    // Folder first: if it does not exist, or was listed without this name, the file is
+    // missing and the kernel is never asked.
+    if (const size_t plen = ParentLen(path)) {
+        const uint64_t dh = HashMoreW(kFnvBasis, path, plen);
+        uint8_t st = LookupDir(dh);
+        if (st == kDirUnknown) st = LearnDir(path, plen, dh);
+        if (st == kDirMissing) {
             InterlockedIncrement(&g_dirShortcuts);
             InterlockedIncrement(&g_probeHits);
             SetLastError(ERROR_PATH_NOT_FOUND);
             return FALSE;
         }
-        // The folder exists: read it once, then every "is this file in here" question
-        // is a lookup instead of a kernel round trip.
-        if (!SetHas(g_listedDirs, kListedSlots, dh)) ListDirectoryW(path, dh);
-        if (SetHas(g_listedDirs, kListedSlots, dh) &&
-            !SetHas(g_knownFiles, kFileSlots, HashPathW(path))) {
-            InterlockedIncrement(&g_listShortcuts);
-            InterlockedIncrement(&g_probeHits);
-            SetLastError(ERROR_FILE_NOT_FOUND);
-            return FALSE;
+        if (st == kDirListed) {
+            AcquireSRWLockShared(&g_fileLock);
+            const bool listed = g_knownFiles.count(h) != 0;
+            ReleaseSRWLockShared(&g_fileLock);
+            if (!listed) {
+                InterlockedIncrement(&g_listShortcuts);
+                InterlockedIncrement(&g_probeHits);
+                SetLastError(ERROR_FILE_NOT_FOUND);
+                return FALSE;
+            }
         }
     }
 
-    const uint32_t h = HashPathW(path);
-    uint32_t i = h & (kAttrSlots - 1);
-    for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kAttrSlots - 1)) {
-        if (g_attrs[i].hash == h) {
-            InterlockedIncrement(&g_probeHits);
-            if (!g_attrs[i].ok) { SetLastError(ERROR_FILE_NOT_FOUND); return FALSE; }
-            *static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(out) = g_attrs[i].data;
-            return TRUE;
-        }
-        if (g_attrs[i].hash == 0) break;
+    AcquireSRWLockShared(&g_fileLock);
+    const auto it = g_attrs.find(h);
+    const bool cached = it != g_attrs.end();
+    const AttrEntry e = cached ? it->second : AttrEntry{};
+    ReleaseSRWLockShared(&g_fileLock);
+    if (cached) {
+        InterlockedIncrement(&g_probeHits);
+        if (!e.ok) { SetLastError(ERROR_FILE_NOT_FOUND); return FALSE; }
+        *static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(out) = e.data;
+        return TRUE;
     }
 
     const BOOL ok = g_realGetFileAttrExW(path, level, out);
-    const LONG n = InterlockedIncrement(&g_probeMisses);
-    if (n <= 12 || (n % 20000) == 0)
+    InterlockedIncrement(&g_probeMisses);
+    const LONG n = InterlockedIncrement(&g_probesLogged);
+    if (n <= 12)
         Log("[probe#%ld] GetFileAttributesExW \"%S\" -> %s", n, path, ok ? "exists" : "missing");
     // Game resources do not change while the game runs, so both answers are safe to keep.
-    i = h & (kAttrSlots - 1);
-    for (uint32_t probe = 0; probe < 8; ++probe, i = (i + 1) & (kAttrSlots - 1)) {
-        if (g_attrs[i].hash == 0) {
-            g_attrs[i].hash = h;
-            g_attrs[i].ok = ok;
-            if (ok) g_attrs[i].data = *static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(out);
-            break;
-        }
-    }
+    AttrEntry fresh = {ok, {}};
+    if (ok) fresh.data = *static_cast<WIN32_FILE_ATTRIBUTE_DATA*>(out);
+    AcquireSRWLockExclusive(&g_fileLock);
+    g_attrs.emplace(h, fresh);
+    ReleaseSRWLockExclusive(&g_fileLock);
     return ok;
 }
 
@@ -1928,29 +1840,12 @@ int HookImportEverywhere(const char* funcName, void* replacement, void** origina
             if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
             auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(modBase + dos->e_lfanew);
             if (nt->Signature != IMAGE_NT_SIGNATURE) continue;
-            const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-            if (!dir.VirtualAddress) continue;
-
-            for (auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(modBase + dir.VirtualAddress);
-                 desc->Name; ++desc) {
-                auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(
-                    modBase + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-                auto* iat = reinterpret_cast<IMAGE_THUNK_DATA32*>(modBase + desc->FirstThunk);
-                for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
-                    if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
-                    auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(modBase + thunk->u1.AddressOfData);
-                    if (strcmp(byName->Name, funcName) != 0) continue;
-                    if (reinterpret_cast<void*>(iat->u1.Function) == replacement) continue;
-                    if (originalOut && !*originalOut)
-                        *originalOut = reinterpret_cast<void*>(iat->u1.Function);
-                    DWORD old = 0;
-                    if (VirtualProtect(iat, sizeof *iat, PAGE_READWRITE, &old)) {
-                        iat->u1.Function = reinterpret_cast<DWORD>(replacement);
-                        VirtualProtect(iat, sizeof *iat, old, &old);
-                        ++patched;
-                    }
-                }
-            }
+            ForEachImport(modBase, nullptr, funcName, [&](IMAGE_THUNK_DATA32* iat) {
+                if (reinterpret_cast<void*>(iat->u1.Function) == replacement) return;
+                if (originalOut && !*originalOut)
+                    *originalOut = reinterpret_cast<void*>(iat->u1.Function);
+                if (WriteImport(iat, replacement)) ++patched;
+            });
         } __except (EXCEPTION_EXECUTE_HANDLER) { /* skip malformed module */ }
     }
     CloseHandle(snap);
@@ -2091,6 +1986,15 @@ bool EnsureOverlay() {
     const uint32_t h = *reinterpret_cast<uint32_t*>(Addr(isaac::kScreenHeight));
     if (w == 0 || h == 0 || w > 16384 || h > 16384) return false;   // graphics not up yet
     if (g_overlay && w == g_overlayW && h == g_overlayH) return true;
+    // Each surface we create stays allocated: the engine holds its reference and we have no
+    // way to drop it. A window being dragged passes through hundreds of sizes, so rebuild
+    // only once the size has held for half a second; until then the old layer is stretched.
+    if (g_overlay) {
+        static uint32_t pendW = 0, pendH = 0;
+        static double pendSince = 0.0;
+        if (w != pendW || h != pendH) { pendW = w; pendH = h; pendSince = Now(); return true; }
+        if (Now() - pendSince < 0.5) return true;
+    }
 
     KColor transparent = {0, 0, 0, 0, 0};
     SmartImage created = {};
@@ -2099,8 +2003,6 @@ bool EnsureOverlay() {
         Log("[overlay] render target creation failed at %ux%u", w, h);
         return false;
     }
-    // The previous surface (if this is a resize) keeps its reference and is dropped by the
-    // engine's own accounting. One surface per resolution change is not a leak worth code.
     g_overlayRef = created;
     g_overlay = created.image;
 
@@ -2361,8 +2263,47 @@ LuaToBoolFn   g_luaToBool   = nullptr;
 LuaLoadStrFn  g_luaLoadStr  = nullptr;
 LuaToLStringFn g_luaToLString = nullptr;
 LuaGetGlobalFn g_luaGetGlobal = nullptr;
+using LuaRawGetIFn   = int (__cdecl*)(void*, int, long long);
+using LuaRawGetFn    = int (__cdecl*)(void*, int);
+using LuaRawSetFn    = void(__cdecl*)(void*, int);
+using LuaPushValueFn = void(__cdecl*)(void*, int);
+LuaRawGetIFn   g_luaRawGetI   = nullptr;
+LuaRawGetFn    g_luaRawGet    = nullptr;
+LuaRawSetFn    g_luaRawSet    = nullptr;
+LuaPushValueFn g_luaPushValue = nullptr;
 LuaPcallkFn  g_realPcallk = nullptr;
 LuaCallkFn   g_realCallk  = nullptr;
+
+// Our globals are read and written raw, past any metatable on _G. A mod that makes _G
+// "strict" (an error for unknown globals) would otherwise raise from inside our hook,
+// outside any pcall: a Lua panic. LUA_REGISTRYINDEX and LUA_RIDX_GLOBALS are the same in
+// the game's 5.3 and REPENTOGON's 5.4. Without the raw functions we fall back to the plain
+// ones, as before.
+constexpr int kLuaRegistryIndex = -1001000;
+constexpr long long kLuaRidxGlobals = 2;
+
+bool RawGlobals() {
+    return g_luaRawGetI && g_luaRawGet && g_luaRawSet && g_luaPushValue && g_luaPushStr;
+}
+
+// Pushes the global's value (in raw mode with the globals table under it) and returns its
+// type. Callers restore the stack top afterwards, as they always did.
+int GetGlobal(void* L, const char* name) {
+    if (!RawGlobals()) return GetGlobal(L, name);
+    g_luaRawGetI(L, kLuaRegistryIndex, kLuaRidxGlobals);
+    g_luaPushStr(L, name);
+    return g_luaRawGet(L, -2);
+}
+
+// Pops the value on top of the stack into the global, like lua_setglobal.
+void SetGlobal(void* L, const char* name) {
+    if (!RawGlobals()) { SetGlobal(L, name); return; }
+    g_luaRawGetI(L, kLuaRegistryIndex, kLuaRidxGlobals);   // v G
+    g_luaPushStr(L, name);                                  // v G k
+    g_luaPushValue(L, -3);                                  // v G k v
+    g_luaRawSet(L, -3);                                     // v G
+    g_luaSettop(L, -3);                                     // -
+}
 
 // Lua runs on the game thread only; anything else calling in (there should be nothing)
 // passes through untouched rather than getting its stack rearranged mid-flight.
@@ -2407,7 +2348,9 @@ void EmulateLuaCall(void* L, int nargs, int nresults) {
 // Both are set from inside a dispatch, where a valid lua_State is in hand. Each push is
 // balanced by the setglobal that pops it, so the stack the engine is mid-call on is
 // untouched. Keyed on the state pointer, so a reloaded VM gets them again.
-constexpr long long kNativeApiVersion = 3;   // 3: HIGH_FPS_INTERMEDIATE + the input edge gate
+// 3: HIGH_FPS_INTERMEDIATE + the input edge gate
+// 4: player settings through HIGH_FPS_SET / HIGH_FPS_SETTINGS; the fps counter is the menu's
+constexpr long long kNativeApiVersion = 4;
 
 enum : LONG { kStatusStarting = 0, kStatusActive = 1, kStatusUnsupported = 2 };
 volatile LONG g_status = kStatusStarting;
@@ -2422,59 +2365,110 @@ double g_presenceCheckedAt = 0.0;
 LONG g_publishedRate = 0;
 LONG g_publishedIntermediate = -1;
 
-// ---- frame cap from Lua -------------------------------------------------------------
-// A mod (e.g. a Mod Config Menu page) may set the global HIGH_FPS_MAXFPS to change MaxFps
-// while the game runs: 0 or less = no cap, otherwise clamped to [kMinLuaFps, kMaxLuaFps].
-// While the global is nil the ini value applies. The limiter reads g_cfg.maxFps on every
-// frame, so a new value takes effect immediately. HIGH_FPS_MAXFPS_APPLIED reports the cap
-// in force, which also tells a mod that this DLL understands the request.
-constexpr int kMinLuaFps = 30;
-constexpr int kMaxLuaFps = 1000;
+// ---- settings bridge ----------------------------------------------------------------
+// The in-game menu (the Workshop item) talks to the DLL through these globals:
+//   HIGH_FPS_SETTINGS  ours: "MaxFps=280;Vrr=1;ShowFps=0;LuaOverlay=1;LuaOverlayNow=1",
+//                      the stored player settings and whether the overlay runs right now
+//   HIGH_FPS_SET       the menu's: "Key=Value;" pairs. Applied, saved, set back to nil.
+//   HIGH_FPS_MAXFPS    any mod's temporary cap (the menu sets 60 while a menu is open).
+//                      Not saved; nil = the player's limit. VRR applies on top.
+//   HIGH_FPS_MAXFPS_APPLIED  ours: the cap in force.
+// Polled about once per 60 Hz frame, so a menu that drops the cap has it before the first
+// key press there. A handful of table lookups, so cheap. The stack is restored as found.
 constexpr int LUA_TNIL_ = 0, LUA_TNUMBER_ = 3, LUA_TSTRING_ = 4;
-int g_iniMaxFps = 0;
-double g_maxFpsCheckedAt = 0.0;
+constexpr double kSettingsPollSeconds = 1.0 / 60.0;
+double g_settingsCheckedAt = 0.0;
 LONG g_publishedMaxFps = -1;
+bool g_settingsDirty = true;
 
-int ClampLuaFps(long v) {
-    if (v <= 0) return 0;
-    if (v < kMinLuaFps) return kMinLuaFps;
-    if (v > kMaxLuaFps) return kMaxLuaFps;
-    return int(v);
+// Unknown keys and values that are not numbers are ignored.
+void ApplySettingsRequest(const char* req) {
+    for (const char* p = req; *p;) {
+        const char* end = strchr(p, ';');
+        if (!end) end = p + strlen(p);
+        const char* eq = static_cast<const char*>(memchr(p, '=', size_t(end - p)));
+        char key[32];
+        const size_t kl = eq ? size_t(eq - p) : 0;
+        if (kl > 0 && kl < sizeof key) {
+            memcpy(key, p, kl);
+            key[kl] = 0;
+            char* numEnd = nullptr;
+            const long v = strtol(eq + 1, &numEnd, 10);
+            if (numEnd == eq + 1) {
+                Log("[lua] HIGH_FPS_SET: %s has no number, ignored", key);
+            } else if (!strcmp(key, "MaxFps")) {
+                g_cfg.limit = ClampFps(v);
+                SaveSetting("MaxFps", g_cfg.limit);
+            } else if (!strcmp(key, "Vrr")) {
+                g_cfg.vrr = v != 0;
+                SaveSetting("Vrr", g_cfg.vrr);
+            } else if (!strcmp(key, "ShowFps")) {
+                g_cfg.showFps = v != 0;
+                SaveSetting("ShowFps", g_cfg.showFps);
+            } else if (!strcmp(key, "LuaOverlay")) {
+                g_cfg.savedLuaOverlay = v != 0;
+                SaveSetting("LuaOverlay", g_cfg.savedLuaOverlay);
+            } else {
+                Log("[lua] HIGH_FPS_SET: unknown setting %s, ignored", key);
+            }
+        }
+        p = *end ? end + 1 : end;
+    }
+    Log("[lua] settings changed in the menu: %s", req);
+    g_settingsDirty = true;
 }
 
-// Reads HIGH_FPS_MAXFPS about once per 60 Hz frame: a mod that drops the cap while a menu
-// is open needs it applied before the first key press there. One table lookup, so cheap.
-// The stack is restored exactly as found.
-constexpr double kMaxFpsPollSeconds = 1.0 / 60.0;
-
-void ApplyLuaMaxFps(void* L) {
-    if (!g_luaGetGlobal || !g_luaToLString || !g_luaGettop || !g_luaSettop) return;
+void PollSettings(void* L) {
+    if (!g_luaToLString || !g_luaGettop || !g_luaSettop || !g_luaPushnil) return;
+    if (!RawGlobals() && !g_luaGetGlobal) return;
     const double now = Now();
-    if (now - g_maxFpsCheckedAt < kMaxFpsPollSeconds && g_publishedMaxFps >= 0) return;
-    g_maxFpsCheckedAt = now;
+    if (now - g_settingsCheckedAt < kSettingsPollSeconds && g_publishedMaxFps >= 0) return;
+    g_settingsCheckedAt = now;
 
     const int top = g_luaGettop(L);
-    const int type = g_luaGetGlobal(L, "HIGH_FPS_MAXFPS");
-    int want = g_iniMaxFps;
+    if (GetGlobal(L, "HIGH_FPS_SET") == LUA_TSTRING_) {
+        char req[256] = "";
+        if (const char* s = g_luaToLString(L, -1, nullptr)) strncpy(req, s, sizeof req - 1);
+        g_luaSettop(L, top);
+        ApplySettingsRequest(req);
+        g_luaPushnil(L);
+        SetGlobal(L, "HIGH_FPS_SET");
+    }
+    g_luaSettop(L, top);
+
+    int limit = g_cfg.limit;
+    bool overridden = false;
+    const int type = GetGlobal(L, "HIGH_FPS_MAXFPS");
     if (type == LUA_TNUMBER_ || type == LUA_TSTRING_) {
         // lua_tolstring converts the pushed copy only; the global itself is untouched.
         if (const char* s = g_luaToLString(L, -1, nullptr)) {
             char* end = nullptr;
             const double d = strtod(s, &end);
-            if (end != s) want = ClampLuaFps(long(d));
+            if (end != s) { limit = ClampFps(long(d)); overridden = true; }
         }
     }
     g_luaSettop(L, top);
 
-    if (want != g_cfg.maxFps) {
-        Log("[lua] MaxFps %d -> %d (%s)", g_cfg.maxFps, want,
-            type == LUA_TNIL_ ? "HIGH_FPS_MAXFPS unset, ini value" : "HIGH_FPS_MAXFPS");
-        g_cfg.maxFps = want;
+    const int cap = CapFor(limit);
+    if (cap != g_cfg.maxFps) {
+        Log("[lua] frame cap %d -> %d (%s)", g_cfg.maxFps, cap,
+            overridden ? "HIGH_FPS_MAXFPS" : "player setting");
+        g_cfg.maxFps = cap;
     }
-    if (want != g_publishedMaxFps) {
-        g_publishedMaxFps = want;
-        g_luaPushInt(L, static_cast<long long>(want));
-        g_luaSetGlobal(L, "HIGH_FPS_MAXFPS_APPLIED");
+    if (cap != g_publishedMaxFps) {
+        g_publishedMaxFps = cap;
+        g_luaPushInt(L, static_cast<long long>(cap));
+        SetGlobal(L, "HIGH_FPS_MAXFPS_APPLIED");
+    }
+    if (g_settingsDirty && g_luaPushStr) {
+        g_settingsDirty = false;
+        char text[128];
+        _snprintf(text, sizeof text, "MaxFps=%d;Vrr=%d;ShowFps=%d;LuaOverlay=%d;LuaOverlayNow=%d",
+                  g_cfg.limit, int(g_cfg.vrr), int(g_cfg.showFps), int(g_cfg.savedLuaOverlay),
+                  int(g_cfg.luaOverlay && !g_overlayFailed));
+        text[sizeof text - 1] = 0;
+        g_luaPushStr(L, text);
+        SetGlobal(L, "HIGH_FPS_SETTINGS");
     }
 }
 
@@ -2525,20 +2519,6 @@ const char kInputEdgeGateChunk[] =
     "end)\n"
     "return true\n";
 
-const char kFpsCounterChunk[] =
-    "if rawget(_G, '__HIGHFPS_COUNTER') then return true end\n"
-    "local Isaac, MC = rawget(_G, 'Isaac'), rawget(_G, 'ModCallbacks')\n"
-    "if Isaac == nil or type(MC) ~= 'table' then return false end\n"
-    "local add, text, width = Isaac.AddCallback, Isaac.RenderText, Isaac.GetScreenWidth\n"
-    "if type(add) ~= 'function' or type(text) ~= 'function' or type(width) ~= 'function'\n"
-    "   or not MC.MC_POST_RENDER then return false end\n"
-    "rawset(_G, '__HIGHFPS_COUNTER', true)\n"
-    "add({ Name = 'High FPS counter' }, MC.MC_POST_RENDER, function()\n"
-    "  local s = tostring(rawget(_G, 'HIGH_FPS_RATE') or 0) .. ' fps'\n"
-    "  text(s, (width() - #s * 6) * 0.5, 3, 1, 1, 1, 0.7)\n"
-    "end, -1)\n"
-    "return true\n";
-
 struct LuaSetup {
     const char* what;
     const char* chunk;
@@ -2550,7 +2530,6 @@ struct LuaSetup {
 constexpr int kLuaSetupMaxTries = 2000;
 
 LuaSetup g_inputGate  = {"input edge gate", kInputEdgeGateChunk};
-LuaSetup g_fpsCounter = {"fps counter", kFpsCounterChunk};
 
 // Runs the chunk above in the state. The stack is restored to exactly what the engine
 // left on it, whatever happens: the engine is mid-call, with its callee and arguments
@@ -2581,13 +2560,6 @@ void InstallInputEdgeGate(void* L) {
         Log("[warn] Input table never appeared in the Lua state - input edge gate not installed");
 }
 
-void InstallFpsCounter(void* L) {
-    if (RunLuaSetup(L, g_fpsCounter))
-        Log("[lua] fps counter installed - the measured rate is drawn at the top of the screen");
-    else if (g_fpsCounter.tries == kLuaSetupMaxTries)
-        Log("[warn] Isaac.AddCallback never appeared in the Lua state - fps counter not installed");
-}
-
 void PublishPresence(void* L) {
     if (!g_luaPushInt || !g_luaSetGlobal || !L) return;
 
@@ -2596,7 +2568,7 @@ void PublishPresence(void* L) {
         if (now - g_presenceCheckedAt >= 0.5) {
             g_presenceCheckedAt = now;
             const int top = g_luaGettop(L);
-            const bool gone = g_luaGetGlobal(L, "HIGH_FPS_STATUS") == 0;
+            const bool gone = GetGlobal(L, "HIGH_FPS_STATUS") == 0;
             g_luaSettop(L, top);
             if (gone) {
                 Log("[lua] announcement missing from state 0x%08X although it was published "
@@ -2610,37 +2582,36 @@ void PublishPresence(void* L) {
     const LONG status = g_status;
     if (L != g_lastLuaState || status != g_publishedStatus) {
         Log("[lua] announcing in state 0x%08X: HIGH_FPS_STATUS = %s, HIGH_FPS_VERSION = %s",
-            (unsigned)reinterpret_cast<uintptr_t>(L), StatusText(status), HIGHFPS_VERSION);
+            (unsigned)reinterpret_cast<uintptr_t>(L), StatusText(status), HIGHFPS_UPSTREAM_VERSION);
         g_lastLuaState = L;
         g_publishedStatus = status;
         g_publishedRate = -1;               // force the rate out again for the new VM
         g_publishedIntermediate = -1;
         g_publishedMaxFps = -1;             // re-publish the applied cap into the new VM
+        g_settingsDirty = true;             // ...and the settings
         g_inputGate.Reset();                // a new VM has a fresh Input table
-        g_fpsCounter.Reset();
-        // The release version, so the auto-updating Workshop companion can tell the user
-        // when this hand-installed DLL has fallen behind. Absent on builds before 0.13.0,
-        // which is itself the information "0.12.0 or older".
+        // The upstream release this build is based on (see version.h), so the original
+        // Workshop companion keeps recognising the DLL. Absent before upstream 0.13.0.
         if (g_luaPushStr) {
-            g_luaPushStr(L, HIGHFPS_VERSION);
-            g_luaSetGlobal(L, "HIGH_FPS_VERSION");
+            g_luaPushStr(L, HIGHFPS_UPSTREAM_VERSION);
+            SetGlobal(L, "HIGH_FPS_VERSION");
             g_luaPushStr(L, StatusText(status));
-            g_luaSetGlobal(L, "HIGH_FPS_STATUS");
+            SetGlobal(L, "HIGH_FPS_STATUS");
         }
         if (status == kStatusActive) {
             g_luaPushInt(L, kNativeApiVersion);
-            g_luaSetGlobal(L, "HIGH_FPS_NATIVE");
+            SetGlobal(L, "HIGH_FPS_NATIVE");
         }
     }
     if (status != kStatusActive) return;
 
-    ApplyLuaMaxFps(L);
+    PollSettings(L);
 
     const LONG rate = g_pushRate;
     if (rate != g_publishedRate) {
         g_publishedRate = rate;
         g_luaPushInt(L, static_cast<long long>(rate));
-        g_luaSetGlobal(L, "HIGH_FPS_RATE");
+        SetGlobal(L, "HIGH_FPS_RATE");
     }
     // Is the frame this dispatch belongs to one vanilla would never have drawn? Published
     // for the edge gate below and for any mod that wants to skip per-frame work on such
@@ -2650,15 +2621,12 @@ void PublishPresence(void* L) {
         if (inter != g_publishedIntermediate) {
             g_publishedIntermediate = inter;
             g_luaPushBool(L, int(inter));
-            g_luaSetGlobal(L, "HIGH_FPS_INTERMEDIATE");
+            SetGlobal(L, "HIGH_FPS_INTERMEDIATE");
         }
         const bool canRunLua = g_luaLoadStr && g_luaToBool && g_luaGettop && g_luaSettop;
         if (canRunLua && g_cfg.inputEdgeGate && !g_inputGate.installed &&
             g_inputGate.tries < kLuaSetupMaxTries)
             InstallInputEdgeGate(L);
-        if (canRunLua && g_cfg.showFps && !g_fpsCounter.installed &&
-            g_fpsCounter.tries < kLuaSetupMaxTries)
-            InstallFpsCounter(L);
     }
 }
 
@@ -2714,6 +2682,12 @@ bool AdoptLuaRuntime() {
     g_luaLoadStr   = reinterpret_cast<LuaLoadStrFn  >(GetProcAddress(rt, "luaL_loadstring"));
     g_luaToLString = reinterpret_cast<LuaToLStringFn>(GetProcAddress(rt, "lua_tolstring"));
     g_luaGetGlobal = reinterpret_cast<LuaGetGlobalFn>(GetProcAddress(rt, "lua_getglobal"));
+    g_luaRawGetI   = reinterpret_cast<LuaRawGetIFn  >(GetProcAddress(rt, "lua_rawgeti"));
+    g_luaRawGet    = reinterpret_cast<LuaRawGetFn   >(GetProcAddress(rt, "lua_rawget"));
+    g_luaRawSet    = reinterpret_cast<LuaRawSetFn   >(GetProcAddress(rt, "lua_rawset"));
+    g_luaPushValue = reinterpret_cast<LuaPushValueFn>(GetProcAddress(rt, "lua_pushvalue"));
+    if (!RawGlobals())
+        Log("[warn] raw table access missing - our globals go through _G's metatable");
     if (!g_luaPushBool || !g_luaToBool || !g_luaLoadStr)
         Log("[warn] lua_pushboolean/lua_toboolean/luaL_loadstring missing - input edge gate off");
 
@@ -2840,23 +2814,7 @@ bool TextSection(const uint8_t** begin, size_t* len) {
 }
 
 uintptr_t ImportSlot(const char* funcName) {
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(g_base);
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(g_base + dos->e_lfanew);
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return 0;
-
-    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(g_base + dir.VirtualAddress);
-    for (; desc->Name; ++desc) {
-        auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA32*>(
-            g_base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
-        auto* iat = reinterpret_cast<IMAGE_THUNK_DATA32*>(g_base + desc->FirstThunk);
-        for (; thunk->u1.AddressOfData; ++thunk, ++iat) {
-            if (thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG32) continue;
-            auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(g_base + thunk->u1.AddressOfData);
-            if (strcmp(byName->Name, funcName) == 0) return reinterpret_cast<uintptr_t>(iat);
-        }
-    }
-    return 0;
+    return reinterpret_cast<uintptr_t>(FirstImport(g_base, nullptr, funcName));
 }
 
 uintptr_t ImportThunk(const uint8_t* text, size_t len, const char* funcName) {
@@ -3005,7 +2963,6 @@ DWORD AnnounceWithoutPatching(LONG status) {
 DWORD WINAPI Init(LPVOID) {
     LoadConfig();
     if (!g_cfg.enabled) return 0;
-    g_iniMaxFps = g_cfg.maxFps;   // what HIGH_FPS_MAXFPS falls back to when unset
 
     // The mod ships under two names so that a loader which will not pick up one of them
     // can be given the other. Somebody will inevitably install both "to be safe", and two
@@ -3055,6 +3012,7 @@ DWORD WINAPI Init(LPVOID) {
 
     char host[MAX_PATH] = {0};
     GetModuleFileNameA(nullptr, host, MAX_PATH);
+    Log("isaac-highfps %s (based on upstream %s)", HIGHFPS_VERSION, HIGHFPS_UPSTREAM_VERSION);
     Log("isaac-highfps: module base 0x%08X (ASLR delta 0x%08X)",
         (unsigned)g_base, (unsigned)(g_base - isaac::kImageBase));
     Log("host exe = %s", host);

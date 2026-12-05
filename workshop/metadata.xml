@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+    <name>High FPS - Settings</name>
+    <directory>highfps_mcm_limit</directory>
+    <id>3851316734</id>
+    <description>[b]Settings and FPS counter for the High FPS DLL. Requires the DLL (see below); does nothing without it.[/b]
+
+High FPS runs the game at your monitor's refresh rate with smooth in-between frames. This item is its settings page in Mod Config Menu. There is no file to edit: the DLL stores the settings itself, the same for every save slot, and changes apply immediately.
+
+[b]Settings[/b] (Mod Config Menu, &quot;High FPS&quot; page)
+[list]
+[*]FPS limit: no limit / 60 / 90 / 120 / 144 / 240 / 280
+[*]G-Sync / FreeSync / VRR: enable it if your monitor uses variable refresh rate, so the frame rate stays inside its range.
+[*]FPS counter: shows the frame rate at the top of the screen.
+[*]Mod graphics: smooth (default) or compatible. Use compatible only if another mod's HUD flickers or the game crashes while mods draw. Applies after a restart.
+[/list]
+Menus and pauses run at 60, as in the original game. While Mod Config Menu or a Dead Sea Scrolls menu (Reworked Foes and other mods) is open, the game also runs at 60, so menu navigation is not too fast.
+
+The status line at the bottom of the page tells you whether the DLL is installed and up to date.
+
+[b]Requirements[/b]
+[list]
+[*][url=https://github.com/Rayekkk/isaac-highfps/releases/latest]High FPS DLL[/url], winmm.dll next to isaac-ng.exe. Older DLLs show &quot;High FPS DLL is too old for this menu&quot;.
+[*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3701683951]Mod Config Menu - Impure[/url]
+[/list]
+
+Based on High FPS by hunchcldev ([url=https://github.com/hunchcldev/isaac-highfps]isaac-highfps[/url]).</description>
+    <version>2.0</version>
+    <visibility>Private</visibility>
+    <tag id="Lua"/>
+    <tag id="Tweaks"/>
+</metadata>

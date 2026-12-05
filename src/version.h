@@ -1,8 +1,9 @@
-// The single source of the release version. package.bat parses this line for the zip
-// name, dllmain publishes it into the Lua state as HIGH_FPS_VERSION, and the Workshop
-// companion compares it against the newest version it was uploaded with.
+// Release versions. package.bat parses HIGHFPS_VERSION for the zip name; the log prints both.
 //
-// Releasing therefore means: bump this, run package.bat, publish the zip - and bump
-// LATEST in the companion's main.lua and re-upload it, or nobody gets told to update.
+// HIGHFPS_VERSION is this fork's own release. HIGHFPS_UPSTREAM_VERSION is the
+// hunchcldev/isaac-highfps release it is based on, and it is what the DLL publishes into Lua
+// as HIGH_FPS_VERSION, so the original Workshop companion keeps treating this DLL as that
+// release instead of reporting an unknown version.
 #pragma once
-#define HIGHFPS_VERSION "0.15.0"
+#define HIGHFPS_VERSION "1.0.0"
+#define HIGHFPS_UPSTREAM_VERSION "0.15.0"
