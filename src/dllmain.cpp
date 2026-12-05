@@ -2140,6 +2140,10 @@ public:
             // Wipe last frame's mod output while we are already bound, rather than paying
             // for a second push/bind/pop earlier in the frame just to do this.
             g_clearRt(Mgr(), nullptr);
+            // Clear() left its own blend state and shader behind. Mods draw next, and text
+            // does not set a blend of its own, so without this it replaced the menu
+            // background under each glyph instead of blending onto it (see-through text).
+            m_state.Restore();
             m_active = true;
             InterlockedIncrement(&g_overlayScopes);
         } __except (OverlayFault("bind", GetExceptionInformation())) {}

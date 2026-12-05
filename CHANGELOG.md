@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.15.0-mcm.3 (fork)
+
+**Text drawn by mods is no longer see-through with `LuaOverlay = 1`.** Clearing the mod layer
+reset the game's blend state, and it was put back only after the mods had drawn. Text sets no
+blend of its own, so in Mod Config Menu and similar menus each glyph replaced the menu
+background instead of blending onto it, and the text looked transparent and washed out. The
+state is now put back right after the clear.
+
 ## v0.15.0-mcm.2 (fork)
 
 **`HIGH_FPS_MAXFPS` is read about 60 times a second instead of twice.** The Mod Config Menu
