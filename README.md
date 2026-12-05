@@ -151,7 +151,7 @@ people need:
 | Setting | Default | What it does |
 |---|---|---|
 | `ShowFps` | 0 | 1 shows the frame rate at the top of the screen |
-| `MaxFps` | 0 | Caps the frame rate, for example 120. 0 means no cap |
+| `MaxFps` | 0 | Caps the frame rate, for example 120. 0 means no cap. A mod can override it while the game runs through the `HIGH_FPS_MAXFPS` global (see the changelog) |
 | `Interpolate` | 1 | 0 gives more frames but no in-between positions |
 | `Enabled` | 1 | 0 switches the mod off without deleting it |
 

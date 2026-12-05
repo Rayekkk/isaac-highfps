@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.15.0-mcm.1 (fork)
+
+**The frame cap can be changed while the game runs, from Lua.** A mod may set the global
+`HIGH_FPS_MAXFPS`: 0 or less means no cap, anything else is clamped to 30-1000. The DLL reads
+it twice a second and it overrides `MaxFps` from the ini; while it is nil the ini value
+applies. The cap in force is published back as `HIGH_FPS_MAXFPS_APPLIED`, which also tells a
+mod that the DLL understands the request. The 60 FPS drop in menus and pauses is unchanged.
+
+The companion page for Mod Config Menu is the Workshop item "High FPS - FPS Limit in Mod
+Config Menu". `HIGH_FPS_VERSION` stays `0.15.0`, so the original Workshop companion keeps
+reporting this build as up to date.
+
 ## v0.15.0
 
 **The Steam build v1.9.7.20 (J514) is supported.** It is v1.9.7.19 with everything moved. No

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include "offsets.h"
 #include "version.h"
 
@@ -2417,6 +2418,58 @@ double g_presenceCheckedAt = 0.0;
 LONG g_publishedRate = 0;
 LONG g_publishedIntermediate = -1;
 
+// ---- frame cap from Lua -------------------------------------------------------------
+// A mod (e.g. a Mod Config Menu page) may set the global HIGH_FPS_MAXFPS to change MaxFps
+// while the game runs: 0 or less = no cap, otherwise clamped to [kMinLuaFps, kMaxLuaFps].
+// While the global is nil the ini value applies. The limiter reads g_cfg.maxFps on every
+// frame, so a new value takes effect immediately. HIGH_FPS_MAXFPS_APPLIED reports the cap
+// in force, which also tells a mod that this DLL understands the request.
+constexpr int kMinLuaFps = 30;
+constexpr int kMaxLuaFps = 1000;
+constexpr int LUA_TNIL_ = 0, LUA_TNUMBER_ = 3, LUA_TSTRING_ = 4;
+int g_iniMaxFps = 0;
+double g_maxFpsCheckedAt = 0.0;
+LONG g_publishedMaxFps = -1;
+
+int ClampLuaFps(long v) {
+    if (v <= 0) return 0;
+    if (v < kMinLuaFps) return kMinLuaFps;
+    if (v > kMaxLuaFps) return kMaxLuaFps;
+    return int(v);
+}
+
+// Reads HIGH_FPS_MAXFPS at most twice a second. The stack is restored exactly as found.
+void ApplyLuaMaxFps(void* L) {
+    if (!g_luaGetGlobal || !g_luaToLString || !g_luaGettop || !g_luaSettop) return;
+    const double now = Now();
+    if (now - g_maxFpsCheckedAt < 0.5 && g_publishedMaxFps >= 0) return;
+    g_maxFpsCheckedAt = now;
+
+    const int top = g_luaGettop(L);
+    const int type = g_luaGetGlobal(L, "HIGH_FPS_MAXFPS");
+    int want = g_iniMaxFps;
+    if (type == LUA_TNUMBER_ || type == LUA_TSTRING_) {
+        // lua_tolstring converts the pushed copy only; the global itself is untouched.
+        if (const char* s = g_luaToLString(L, -1, nullptr)) {
+            char* end = nullptr;
+            const double d = strtod(s, &end);
+            if (end != s) want = ClampLuaFps(long(d));
+        }
+    }
+    g_luaSettop(L, top);
+
+    if (want != g_cfg.maxFps) {
+        Log("[lua] MaxFps %d -> %d (%s)", g_cfg.maxFps, want,
+            type == LUA_TNIL_ ? "HIGH_FPS_MAXFPS unset, ini value" : "HIGH_FPS_MAXFPS");
+        g_cfg.maxFps = want;
+    }
+    if (want != g_publishedMaxFps) {
+        g_publishedMaxFps = want;
+        g_luaPushInt(L, static_cast<long long>(want));
+        g_luaSetGlobal(L, "HIGH_FPS_MAXFPS_APPLIED");
+    }
+}
+
 // ---- input edge gate ----------------------------------------------------------------
 // The engine polls input once per 60 Hz frame, in the pre-step our wrapper hook replays
 // on real frames only. "Triggered" is an edge in that poll: true from the poll that saw
@@ -2554,6 +2607,7 @@ void PublishPresence(void* L) {
         g_publishedStatus = status;
         g_publishedRate = -1;               // force the rate out again for the new VM
         g_publishedIntermediate = -1;
+        g_publishedMaxFps = -1;             // re-publish the applied cap into the new VM
         g_inputGate.Reset();                // a new VM has a fresh Input table
         g_fpsCounter.Reset();
         // The release version, so the auto-updating Workshop companion can tell the user
@@ -2571,6 +2625,8 @@ void PublishPresence(void* L) {
         }
     }
     if (status != kStatusActive) return;
+
+    ApplyLuaMaxFps(L);
 
     const LONG rate = g_pushRate;
     if (rate != g_publishedRate) {
@@ -2941,6 +2997,7 @@ DWORD AnnounceWithoutPatching(LONG status) {
 DWORD WINAPI Init(LPVOID) {
     LoadConfig();
     if (!g_cfg.enabled) return 0;
+    g_iniMaxFps = g_cfg.maxFps;   // what HIGH_FPS_MAXFPS falls back to when unset
 
     // The mod ships under two names so that a loader which will not pick up one of them
     // can be given the other. Somebody will inevitably install both "to be safe", and two

@@ -12,6 +12,7 @@ Interpolate = 1
 
 ; 0 = run at whatever the display allows. Otherwise a hard cap, e.g. 120.
 ; The mod drops to 60 on its own during loads and menus regardless of this.
+; A mod that sets HIGH_FPS_MAXFPS (e.g. a Mod Config Menu page) overrides this value.
 MaxFps = 0
 
 ; Keeps mod Lua callbacks at their normal 60 per second even though the game now renders
