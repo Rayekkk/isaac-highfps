@@ -6,10 +6,10 @@ The game is locked to 60 FPS. This mod removes the lock and gives the extra fram
 in-between positions, so movement is smooth at 120, 144, 165 or 240 Hz. Game speed, timing and
 seeds do not change.
 
-**[Download the latest release](https://github.com/hunchcldev/isaac-highfps/releases/latest)**
+**[Download the latest release](https://github.com/Rayekkk/isaac-highfps/releases/latest)**
 
 This is a beta. If something stutters or looks wrong, please
-[open an issue](https://github.com/hunchcldev/isaac-highfps/issues) and attach the log file
+[open an issue](https://github.com/Rayekkk/isaac-highfps/issues) and attach the log file
 (see [Problems](#problems)).
 
 ## What you need
@@ -26,7 +26,7 @@ is out, and the Workshop item tells you so.
 ## Install
 
 1. Download the zip from the
-   [Releases page](https://github.com/hunchcldev/isaac-highfps/releases/latest) and unzip it.
+   [Releases page](https://github.com/Rayekkk/isaac-highfps/releases/latest) and unzip it.
    The only file you need is `winmm.dll`. If your browser or antivirus blocks the download,
    see [Antivirus warnings](#antivirus-warnings).
 
