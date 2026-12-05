@@ -2438,11 +2438,15 @@ int ClampLuaFps(long v) {
     return int(v);
 }
 
-// Reads HIGH_FPS_MAXFPS at most twice a second. The stack is restored exactly as found.
+// Reads HIGH_FPS_MAXFPS about once per 60 Hz frame: a mod that drops the cap while a menu
+// is open needs it applied before the first key press there. One table lookup, so cheap.
+// The stack is restored exactly as found.
+constexpr double kMaxFpsPollSeconds = 1.0 / 60.0;
+
 void ApplyLuaMaxFps(void* L) {
     if (!g_luaGetGlobal || !g_luaToLString || !g_luaGettop || !g_luaSettop) return;
     const double now = Now();
-    if (now - g_maxFpsCheckedAt < 0.5 && g_publishedMaxFps >= 0) return;
+    if (now - g_maxFpsCheckedAt < kMaxFpsPollSeconds && g_publishedMaxFps >= 0) return;
     g_maxFpsCheckedAt = now;
 
     const int top = g_luaGettop(L);

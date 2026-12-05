@@ -1,10 +1,17 @@
 # Changelog
 
+## v0.15.0-mcm.2 (fork)
+
+**`HIGH_FPS_MAXFPS` is read about 60 times a second instead of twice.** The Mod Config Menu
+page drops the cap to 60 while that menu is open, because the menu counts held keys in
+rendered frames and scrolls several entries per tap at a high frame rate. Half a second of
+delay let the first taps through at the full rate.
+
 ## v0.15.0-mcm.1 (fork)
 
 **The frame cap can be changed while the game runs, from Lua.** A mod may set the global
 `HIGH_FPS_MAXFPS`: 0 or less means no cap, anything else is clamped to 30-1000. The DLL reads
-it twice a second and it overrides `MaxFps` from the ini; while it is nil the ini value
+it (twice a second in this release) and it overrides `MaxFps` from the ini; while it is nil the ini value
 applies. The cap in force is published back as `HIGH_FPS_MAXFPS_APPLIED`, which also tells a
 mod that the DLL understands the request. The 60 FPS drop in menus and pauses is unchanged.
 
