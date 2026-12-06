@@ -109,6 +109,7 @@ inline constexpr uintptr_t kEntVelocity    = 0x360;  // float2
 inline constexpr uintptr_t kEntFrictionBase= 0x368;
 inline constexpr uintptr_t kEntFriction    = 0x36C;
 inline constexpr uintptr_t kEntTimeScale   = 0x39C;  // float, ctor-init 1.0 at 0x6A94F0
+inline constexpr uintptr_t kEntParent      = 0x3BC;  // Entity* (REPENTOGON ZHL _parent); compared, never followed
 
 inline constexpr uint64_t kFlagNoInterpolate      = 1ull << 1;
 inline constexpr uint64_t kFlagInterpolationUpdate= 1ull << 14;
@@ -154,7 +155,8 @@ inline uintptr_t kSnapScaleB = 0x00BF93E8;  // [VER]+[LIVE] float 2.0
 // The CRT floor() every snap site calls. Each site is `mulss` by the scale product,
 // `addss` a 0.5 constant, `call floor`, `divss` back - i.e. round-to-nearest on the RT
 // grid. The sites are found at runtime by exactly that context (a direct E8 call to
-// floor with a 0.5 addss and a kSnapScaleA reference in the preceding bytes), never by
+// floor with a 0.5 addss and a reference to the 0.65 world->screen constant or either
+// render-scale factor in the preceding bytes), never by
 // a hardcoded list: the compiler inlined the idiom dozens of times and a list would rot.
 inline uintptr_t kCrtFloor = 0x00AF0917;    // [VER] double floor(double), cdecl
 

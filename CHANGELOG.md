@@ -1,5 +1,52 @@
 # Changelog
 
+## v1.1.0
+
+**Update notice.** The Workshop item updates itself and the DLL does not. The DLL now publishes
+its release as `HIGH_FPS_BUILD`, and the settings page says when a newer DLL is out, with the
+address to get it. A short note says so at the first run after starting the game too; the new
+*Update notices* setting turns that note off. The page no longer switches itself off for an
+older DLL: each option works if the DLL stores it and says "unavailable" otherwise. With a DLL
+older than 1.1.0, *off* lasts until the game closes, since that DLL cannot store it. The
+Workshop item is public now.
+
+**Fixed**
+- Entities a mod moves from a render callback stayed where they spawned. Detailed Lemegeton
+  Sprites showed Tainted Bethany's item icons by the door she came in through instead of on the
+  wisps. A move made during a render is now kept as the original game keeps one: from the frame
+  drawn right after the logic tick, for entities that do not move on their own.
+- A frame cap under 60 slowed the game itself down: the game runs at most one update per frame.
+  The 60 FPS limit with VRR on capped at 57, and so did the 60 held while a mod menu was open,
+  which ran the game at 95% speed. No cap goes below 60 now.
+- The file cache covered every path with "mods" or "resources" in it, including the
+  `disable.it` the Mods menu writes while the game runs, so a mod switched off there could keep
+  loading. It now covers only a whole folder named `resources` or `resources-<x>` below the game
+  folder, and it finds names beyond ASCII that differ only in case, as Windows and Wine do.
+- Settings were not saved when the game folder's name had characters outside the system code
+  page. The ini is now read and written with the Unicode functions.
+- The settings page wiped a value another mod had put in `HIGH_FPS_MAXFPS`. It now puts it back
+  when the mod menu closes.
+- "Restart the game to apply" stayed on the REPENTOGON copy and after an overlay fault.
+- A second game process (one still closing, or the REPENTOGON copy) stopped High FPS from
+  starting, with no log.
+- On an unknown game version the signature scan could run while the Steam stub was still
+  decrypting the code, and the limiter patch assumed a fixed jump distance. The scan now retries
+  for a few seconds and the patch reads the distance.
+- An entity could lose its motion history now and then and snap for one tick.
+- After an interpolation fault the game no longer dropped to 60 in menus and loads.
+- `[hitch]` lines flooded the log at a 30-45 FPS limit (Steam Deck); they are limited now.
+- Lua globals could not be read or written if the game's Lua lacked the raw table functions;
+  the fallback called itself until the stack ran out.
+- `HIGH_FPS_MAXFPS` set to infinity now caps at 1000 and NaN is ignored.
+- A Brimstone or Technology beam, a held Mom's Knife and the Forgotten's club trailed a tick
+  behind the running player. They now move with him.
+- In big rooms the background bounced where the camera eased in or out behind the player or
+  stopped at the room's edge. That drift now arrives smoothly across the frame.
+- In co-op, and with Jacob and Esau when one was blocked, the background juddered: the scroll
+  followed one player while the camera follows both. With more than one player the scroll now
+  follows the camera itself.
+- On a build where the pixel-snap scale cannot be read, the log now says so once.
+
 ## v1.0.0
 
 The first release with this fork's own version number. It is based on upstream v0.15.0 and

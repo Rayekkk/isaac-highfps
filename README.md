@@ -65,9 +65,10 @@ Mod Config Menu, page **High FPS**:
 | Setting | What it does |
 |---|---|
 | FPS limit | No limit, 60, 90, 120, 144, 240 or 280 |
-| G-Sync / FreeSync / VRR | Enable it if your monitor uses variable refresh rate. The game then stays a few frames under the limit, inside the monitor's range. Use a limit at your refresh rate, e.g. 144 on a 144 Hz monitor |
+| G-Sync / FreeSync / VRR | Enable it if your monitor uses variable refresh rate. The game then stays a few frames under the limit, inside the monitor's range. Use a limit at your refresh rate, e.g. 144 on a 144 Hz monitor. No cap goes below 60, so with the 60 limit or no limit VRR changes nothing |
 | FPS counter | Shows the frame rate at the top of the screen |
 | Mod graphics | *Smooth* (default) or *compatible*. Use compatible only if another mod's HUD flickers or the game crashes while mods draw. Applies after a restart |
+| Update notices | On by default. The Workshop item updates itself, the DLL does not: when a newer DLL is out, a short note says so at the first run after starting the game. Off hides that note; this page always shows it. With a DLL older than 1.1.0, off lasts until the game closes |
 
 Changes apply at once and are the same in every save slot. The DLL stores them in
 `isaac-highfps.ini` next to itself; there is no need to edit that file.
@@ -75,22 +76,27 @@ Changes apply at once and are the same in every save slot. The DLL stores them i
 Menus and pauses run at 60, as in the original game. While Mod Config Menu or a Dead Sea
 Scrolls menu is open, the game runs at 60 too, so the menu does not scroll too fast.
 
-The status line at the bottom of the page says whether the DLL is running.
+The status line at the bottom of the page says whether the DLL is running. With an older DLL
+every option the page knows works if that DLL supports it and says *unavailable* otherwise.
 
 ## Problems
 
 | What you see | What it means | What to do |
 |---|---|---|
 | "High FPS DLL not installed" on the settings page | No DLL was found | Check that `winmm.dll` is next to `isaac-ng.exe` and that your antivirus has not removed it |
-| "High FPS DLL is too old for this menu" | An older or the original DLL | Install the latest release from this page |
-| "High FPS needs an update for this game" | This release does not work with your game version and has changed nothing | Install the latest release, or open an issue |
+| "High FPS DLL is too old for this menu" | A DLL from before 1.0.0, or the original DLL. 1.0.0 shows "DLL update available" instead | Install the latest release from this page |
+| "DLL update available" | The Workshop item knows a newer DLL than the one installed | Install the latest release from this page; the note at the run start can be turned off on the settings page |
+| "High FPS needs an update for this game" | This release does not work with your game version; the game runs at 60 as usual | Install the latest release, or open an issue |
 | Nothing changes and there is no log file | Windows did not load the DLL | Check the folder, then try [the second file name](#if-windows-does-not-load-the-dll) |
 | There is a log file but the game stays at 60 | The display runs at 60 Hz, or vsync is on | Check the refresh rate in Windows display settings; turn vsync off for the game in your GPU driver |
 | A mod's HUD flickers or the game crashes while mods draw | That mod does not get along with smooth mod graphics | Settings page: *Mod graphics: compatible*, restart |
+| Health bars, damage numbers or name tags from another mod trail behind moving enemies | That mod draws them from its main render pass, which runs 60 times a second | Settings page: *Mod graphics: compatible*, restart |
 | The download is blocked or the file disappears | Your browser or antivirus stepped in | See [Antivirus warnings](#antivirus-warnings) |
 
-The log file is `%TEMP%\isaac-highfps.log`. Press `Win + R`, paste that and press Enter.
-Attach it when you report a problem.
+The log file is `%TEMP%\isaac-highfps.log`, or next to `winmm.dll` if that fails. Press
+`Win + R`, paste that and press Enter. On Steam Deck and Linux (Proton), `%TEMP%` is
+`steamapps/compatdata/250900/pfx/drive_c/users/steamuser/AppData/Local/Temp/`. Attach the log
+when you report a problem.
 
 ### If Windows does not load the DLL
 
@@ -103,6 +109,9 @@ On a few systems `winmm.dll` is not picked up. The zip has the same DLL under a 
 
 To undo this, delete the copied file and rename the original back. Use one of the two names,
 never both.
+
+Steam's *Verify integrity of game files*, and some game updates, put the original
+`dbghelp.dll` back. Repeat these steps after one.
 
 ## Steam Deck and Linux
 
@@ -126,7 +135,8 @@ The Binding of Isaac Rebirth\Repentogon\winmm.dll
 ```
 
 You can have the DLL in both folders at once. Use `winmm.dll` there, not the `dbghelp.dll`
-alternative. Smooth mod graphics are not available on that copy, so other mods' drawing code
+alternative. Each copy keeps its own `isaac-highfps.ini` in its own folder, so the settings
+are separate. Smooth mod graphics are not available on that copy, so other mods' drawing code
 runs at the display rate there.
 
 ## Antivirus warnings
@@ -150,8 +160,11 @@ the file `winmm.dll` in your game folder (the file, not the folder).
 
 ## Mods
 
-Other mods keep working. They expect their drawing code to run 60 times a second, so the DLL
-keeps running it 60 times a second and shows what they drew on every frame in between.
+Other mods keep working. They expect their main render pass to run 60 times a second, so the
+DLL keeps running it 60 times a second and shows what they drew on every frame in between.
+Drawing attached to enemies, familiars, pickups and the player runs on every frame; its author
+can use `HIGH_FPS_INTERMEDIATE` to tell the frames in between apart (see
+[docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#for-mod-authors)).
 
 Mod authors: the globals the DLL publishes, and how to ask it for a frame cap, are in
 [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#for-mod-authors).
@@ -165,7 +178,8 @@ Three changes are made to the running game in memory; no file of the game is mod
 3. For the frames in between, every moving thing is drawn where it would be at that moment.
 
 Before anything is changed, every place the DLL is about to touch is compared with what it
-expects to find. If one of them does not match, nothing is changed and the game runs as usual.
+expects to find. If one of them does not match, that change is not made. Without the limiter
+change the game runs at 60 as usual.
 Details are in [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md).
 
 ## Building

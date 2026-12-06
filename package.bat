@@ -7,6 +7,13 @@ set VER=
 for /f tokens^=2^ delims^=^" %%v in ('findstr /c:"define HIGHFPS_VERSION " src\version.h') do set VER=%%v
 if not defined VER (echo could not read HIGHFPS_VERSION from src\version.h & exit /b 1)
 
+rem The Workshop item's update notice compares the installed DLL with LATEST_DLL ("." stands
+rem for the quotes, which findstr cannot take inside /c:).
+findstr /r /c:"local LATEST_DLL = .%VER%." workshop\main.lua >nul || (
+    echo workshop\main.lua: LATEST_DLL is not %VER%. Bump it, and upload the Workshop item after the release.
+    exit /b 1
+)
+
 call "%~dp0build.bat" || exit /b 1
 
 if exist release rmdir /s /q release

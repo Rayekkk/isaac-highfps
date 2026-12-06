@@ -13,20 +13,21 @@ High FPS runs the game at your monitor's refresh rate with smooth in-between fra
 [*]G-Sync / FreeSync / VRR: enable it if your monitor uses variable refresh rate, so the frame rate stays inside its range.
 [*]FPS counter: shows the frame rate at the top of the screen.
 [*]Mod graphics: smooth (default) or compatible. Use compatible only if another mod's HUD flickers or the game crashes while mods draw. Applies after a restart.
+[*]Update notices: on by default. This item updates itself, the DLL does not. When a newer DLL is out, a short note says so at the first run after starting the game. Off hides that note; the settings page always shows it. With a DLL older than 1.1.0, off lasts until the game closes.
 [/list]
 Menus and pauses run at 60, as in the original game. While Mod Config Menu or a Dead Sea Scrolls menu (Reworked Foes and other mods) is open, the game also runs at 60, so menu navigation is not too fast.
 
-The status line at the bottom of the page tells you whether the DLL is installed and up to date.
+The status line at the bottom of the page tells you whether the DLL is installed and up to date. With an older DLL every option works if that DLL supports it and says &quot;unavailable&quot; otherwise.
 
 [b]Requirements[/b]
 [list]
-[*][url=https://github.com/Rayekkk/isaac-highfps/releases/latest]High FPS DLL[/url], winmm.dll next to isaac-ng.exe. Older DLLs show &quot;High FPS DLL is too old for this menu&quot;.
+[*][url=https://github.com/Rayekkk/isaac-highfps/releases/latest]High FPS DLL[/url], winmm.dll next to isaac-ng.exe. A DLL from before 1.0.0, or the original DLL, shows &quot;High FPS DLL is too old for this menu&quot;; 1.0.0 shows that an update is available.
 [*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3701683951]Mod Config Menu - Impure[/url]
 [/list]
 
 Based on High FPS by hunchcldev ([url=https://github.com/hunchcldev/isaac-highfps]isaac-highfps[/url]).</description>
-    <version>2.0</version>
-    <visibility>Private</visibility>
+    <version>2.1</version>
+    <visibility>Public</visibility>
     <tag id="Lua"/>
     <tag id="Tweaks"/>
 </metadata>

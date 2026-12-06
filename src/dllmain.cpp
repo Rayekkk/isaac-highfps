@@ -1,13 +1,13 @@
-// Isaac high-FPS — milestone A: decouple the render loop from the logic cadence.
+// High FPS for The Binding of Isaac: Repentance+.
 //
 // Vanilla: main() paces itself to exactly 1/60 s and calls the update wrapper once per
 // iteration. The wrapper drives a phase machine that alternates logic tick / render
 // preview, so the frame counter advances 2 per 1/30 s tick.
 //
-// Here we (1) remove the pacing so the loop free-runs at the display rate, and
-// (2) gate the update wrapper back to its vanilla 60 Hz cadence. Gameplay speed is
-// therefore unchanged while the render loop runs as fast as the display allows.
-// Motion is still only 60 Hz at this stage — intermediate previews come in milestone B.
+// Here we remove the pacing so the loop runs at the display rate (or the player's cap),
+// gate the update wrapper back to its vanilla 60 Hz cadence so gameplay speed is
+// unchanged, and give the frames in between interpolated positions, a 60 Hz Lua cadence
+// and the mod layer composited from the last real frame. docs/HOW-IT-WORKS.md has the tour.
 #include <windows.h>
 #include <tlhelp32.h>
 #include <cmath>
@@ -28,10 +28,12 @@ void Log(const char* fmt, ...) {
     if (!g_log) return;
     va_list ap;
     va_start(ap, fmt);
+    _lock_file(g_log);   // one line at a time: the Init and sampler threads log too
     vfprintf(g_log, fmt, ap);
-    va_end(ap);
     fputc('\n', g_log);
     fflush(g_log);
+    _unlock_file(g_log);
+    va_end(ap);
 }
 
 uintptr_t g_base = 0;
@@ -51,21 +53,28 @@ struct Config {
     bool luaVanillaCadence = true;   // pin mod callbacks to the vanilla 60 Hz
     bool luaOverlay = true;          // and composite what they draw onto every frame
     bool savedLuaOverlay = true;     // LuaOverlay as stored; the menu's change applies next start
+    bool startLuaOverlay = true;     // LuaOverlay as this session started with it
     bool subpixelSprites = true;     // neutralise the renderer's RT-pixel snapping
     bool inputEdgeGate = true;       // report an input edge once per poll, not once per frame
     bool rayCadence = true;          // keep the stage light rays' glimmer at its 60 Hz pace
     bool sceneMotion = true;         // smooth the room-transition slide and the menu camera too
     bool showFps = false;
+    bool updateNotice = true;        // the Workshop item may say a newer DLL is out
     bool pretendUnsupported = false;
     bool useSignatures = false;
 } g_cfg;
 
 // Player settings live in isaac-highfps.ini next to the DLL. The in-game menu (the Workshop
 // item) changes them and the DLL writes the file, so nobody has to edit it. Only MaxFps,
-// Vrr, ShowFps and LuaOverlay are player settings; every other key is a developer switch.
-char g_cfgPath[MAX_PATH] = "";
+// Vrr, ShowFps, LuaOverlay and UpdateNotice are player settings; every other key is a
+// developer switch.
+// Wide: the game may sit in a folder whose name the ANSI code page cannot spell, and the
+// ANSI calls would then read defaults and fail every save.
+wchar_t g_cfgPath[MAX_PATH * 2] = L"";
 
-constexpr int kMinFps = 30, kMaxFps = 1000, kVrrMargin = 3;
+// The engine runs at most one 60 Hz update per loop pass, so a cap under 60 slows the game
+// itself down. 60 is the floor, VRR margin or not.
+constexpr int kMinFps = 60, kMaxFps = 1000, kVrrMargin = 3;
 
 int ClampFps(long v) {
     if (v <= 0) return 0;
@@ -80,41 +89,62 @@ int CapFor(int limit) {
     return limit - kVrrMargin < kMinFps ? kMinFps : limit - kVrrMargin;
 }
 
+// Keys are plain ASCII names.
+void WideKey(const char* key, wchar_t (&out)[32]) {
+    size_t i = 0;
+    for (; key[i] && i < 31; ++i) out[i] = wchar_t(key[i]);
+    out[i] = 0;
+}
+
 void SaveSetting(const char* key, int value) {
     if (!g_cfgPath[0]) return;
-    char v[16];
-    _snprintf(v, sizeof v, "%d", value);
-    v[sizeof v - 1] = 0;
-    if (!WritePrivateProfileStringA("highfps", key, v, g_cfgPath))
-        Log("[warn] could not save %s to %s (error %lu)", key, g_cfgPath, GetLastError());
+    wchar_t k[32], v[16];
+    WideKey(key, k);
+    _snwprintf(v, 16, L"%d", value);
+    v[15] = 0;
+    if (!WritePrivateProfileStringW(L"highfps", k, v, g_cfgPath))
+        Log("[warn] could not save %s to %ls (error %lu)", key, g_cfgPath, GetLastError());
+}
+
+int IniInt(const char* key, int def) {
+    wchar_t k[32];
+    WideKey(key, k);
+    return int(GetPrivateProfileIntW(L"highfps", k, def, g_cfgPath));
 }
 
 void LoadConfig() {
-    char path[MAX_PATH];
-    if (!GetModuleFileNameA(g_self, path, MAX_PATH)) return;
-    if (char* slash = strrchr(path, '\\')) slash[1] = 0;
-    strcat(path, "isaac-highfps.ini");
-    strcpy(g_cfgPath, path);
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;   // defaults are fine
+    static const wchar_t kName[] = L"isaac-highfps.ini";
+    wchar_t path[MAX_PATH * 2];
+    const DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH * 2);
+    if (!n || n >= MAX_PATH * 2) return;
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (!slash) return;
+    slash[1] = 0;
+    if (size_t(slash + 1 - path) + _countof(kName) > _countof(path)) return;
+    wcscat(path, kName);
+    wcscpy(g_cfgPath, path);
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return;   // defaults are fine
 
-    g_cfg.enabled     = GetPrivateProfileIntA("highfps", "Enabled", 1, path) != 0;
-    g_cfg.interpolate = GetPrivateProfileIntA("highfps", "Interpolate", 1, path) != 0;
-    g_cfg.limit       = ClampFps(GetPrivateProfileIntA("highfps", "MaxFps", 0, path));
-    g_cfg.vrr         = GetPrivateProfileIntA("highfps", "Vrr", 0, path) != 0;
-    g_cfg.log         = GetPrivateProfileIntA("highfps", "Log", 1, path) != 0;
-    g_cfg.profile     = GetPrivateProfileIntA("highfps", "Profile", 0, path) != 0;
-    g_cfg.diag        = GetPrivateProfileIntA("highfps", "Diag", 0, path) != 0;
-    g_cfg.cacheFileProbes = GetPrivateProfileIntA("highfps", "CacheFileProbes", 1, path) != 0;
-    g_cfg.luaVanillaCadence = GetPrivateProfileIntA("highfps", "LuaVanillaCadence", 1, path) != 0;
-    g_cfg.luaOverlay        = GetPrivateProfileIntA("highfps", "LuaOverlay", 1, path) != 0;
+    g_cfg.enabled     = IniInt("Enabled", 1) != 0;
+    g_cfg.interpolate = IniInt("Interpolate", 1) != 0;
+    g_cfg.limit       = ClampFps(IniInt("MaxFps", 0));
+    g_cfg.vrr         = IniInt("Vrr", 0) != 0;
+    g_cfg.log         = IniInt("Log", 1) != 0;
+    g_cfg.profile     = IniInt("Profile", 0) != 0;
+    g_cfg.diag        = IniInt("Diag", 0) != 0;
+    g_cfg.cacheFileProbes = IniInt("CacheFileProbes", 1) != 0;
+    g_cfg.luaVanillaCadence = IniInt("LuaVanillaCadence", 1) != 0;
+    g_cfg.luaOverlay        = IniInt("LuaOverlay", 1) != 0;
     g_cfg.savedLuaOverlay   = g_cfg.luaOverlay;
-    g_cfg.subpixelSprites   = GetPrivateProfileIntA("highfps", "SubpixelSprites", 1, path) != 0;
-    g_cfg.inputEdgeGate     = GetPrivateProfileIntA("highfps", "InputEdgeGate", 1, path) != 0;
-    g_cfg.rayCadence        = GetPrivateProfileIntA("highfps", "RayCadence", 1, path) != 0;
-    g_cfg.sceneMotion       = GetPrivateProfileIntA("highfps", "SceneMotion", 1, path) != 0;
-    g_cfg.showFps           = GetPrivateProfileIntA("highfps", "ShowFps", 0, path) != 0;
-    g_cfg.pretendUnsupported = GetPrivateProfileIntA("highfps", "PretendUnsupported", 0, path) != 0;
-    g_cfg.useSignatures     = GetPrivateProfileIntA("highfps", "UseSignatures", 0, path) != 0;
+    g_cfg.startLuaOverlay   = g_cfg.luaOverlay;
+    g_cfg.subpixelSprites   = IniInt("SubpixelSprites", 1) != 0;
+    g_cfg.inputEdgeGate     = IniInt("InputEdgeGate", 1) != 0;
+    g_cfg.rayCadence        = IniInt("RayCadence", 1) != 0;
+    g_cfg.sceneMotion       = IniInt("SceneMotion", 1) != 0;
+    g_cfg.showFps           = IniInt("ShowFps", 0) != 0;
+    g_cfg.updateNotice      = IniInt("UpdateNotice", 1) != 0;
+    g_cfg.pretendUnsupported = IniInt("PretendUnsupported", 0) != 0;
+    g_cfg.useSignatures     = IniInt("UseSignatures", 0) != 0;
     g_cfg.maxFps = CapFor(g_cfg.limit);
 }
 
@@ -350,6 +380,9 @@ struct Track {
     float prev[2];
     float cur[2];
     uint32_t stamp;
+    // Where a mod last put the entity during a render, and in which tick (0 = never).
+    float put[2];
+    uint32_t putStamp;
 };
 
 uint32_t Fingerprint(uintptr_t e) {
@@ -366,18 +399,23 @@ constexpr uint32_t kTrackSlots = 4096;   // rooms hold well under a hundred enti
 Track g_track[kTrackSlots] = {};
 uint32_t g_trackStamp = 0;
 
+// A stale slot does not end the search: the entity may sit further along, placed there
+// while the stale one was still alive. Only a never-used slot does.
 Track* FindTrack(uintptr_t e, bool create) {
     uint32_t i = uint32_t((e >> 4) * 2654435761u) & (kTrackSlots - 1);
+    Track* freeSlot = nullptr;
     for (uint32_t probe = 0; probe < 32; ++probe, i = (i + 1) & (kTrackSlots - 1)) {
-        if (g_track[i].entity == e) return &g_track[i];
-        if (!g_track[i].entity || g_trackStamp - g_track[i].stamp > 4) {
-            if (!create) return nullptr;
-            g_track[i].entity = e;
-            g_track[i].stamp = g_trackStamp;
-            return &g_track[i];
-        }
+        Track& t = g_track[i];
+        if (t.entity == e) return &t;
+        const bool unused = t.entity == 0;
+        if (!freeSlot && (unused || g_trackStamp - t.stamp > 4)) freeSlot = &t;
+        if (unused) break;
     }
-    return nullptr;   // pathological clustering: skip rather than stall
+    if (!create || !freeSlot) return nullptr;   // none free: skip rather than stall
+    freeSlot->entity = e;
+    freeSlot->stamp = g_trackStamp;
+    freeSlot->putStamp = 0;
+    return freeSlot;
 }
 
 // ------------------------------------------------------------- room scroll
@@ -405,11 +443,12 @@ struct CamTrack {
     bool  locked[2]; // per-axis: player currently screen-locked on this axis
     float sTarget[2];// per-axis: drawn player screen position we hold (snap-anchored)
     float fb[2];     // per-axis: f(player authoritative pos) at the last real frame
+    float drift[2];  // per-axis: how far sTarget moved at the last real frame while locked
 } g_cam = {};
 
 // The player's sub-frame movement this frame (rendered position minus authoritative), captured
-// while PreviewPass predicts the player and consumed by PreviewCamera to keep him screen-locked.
-// Zero on a real frame and whenever there is no player, so the camera stays authoritative.
+// while PreviewPass predicts the player. Diagnostic only: DiagDump logs it as pd=. The scroll
+// lock itself works from the player's position (see SampleCamera / PreviewCamera).
 float g_playerRenderDelta[2] = {0.0f, 0.0f};
 
 float* CamField() {
@@ -449,7 +488,14 @@ inline float SnapScale() {
     if (g_subpixelActive) return 0.0f;
     const float s = *reinterpret_cast<float*>(Addr(isaac::kSnapScaleA))
                   * *reinterpret_cast<float*>(Addr(isaac::kSnapScaleB));
-    return (s > 0.01f && s < 1024.0f) ? s : 0.0f;
+    if (s > 0.01f && s < 1024.0f) return s;
+    static bool told = false;
+    if (!told && s != 0.0f) {   // 0: the graphics are not up yet
+        told = true;
+        Log("[camera] snap scale %g is implausible; the player may shiver by one pixel in big "
+            "rooms with SubpixelSprites=0", s);
+    }
+    return 0.0f;
 }
 
 // A camera step larger than this is a room change or a hard snap, not a scroll, and must not
@@ -484,11 +530,14 @@ void SampleCamera() {
     const uintptr_t e = g_playerEnt;
     const bool player = PlayerValid(e);
     for (int a = 0; a < 2; ++a) {
+        g_cam.drift[a] = 0.0f;
         if (fresh || !player) { g_cam.locked[a] = false; continue; }
         const float fbNew =
             MapToScreen(a, reinterpret_cast<float*>(e + isaac::kEntPosition)[a]);
-        if (g_cam.locked[a])
-            g_cam.sTarget[a] += (c[a] - g_cam.cur[a]) + (fbNew - g_cam.fb[a]);
+        if (g_cam.locked[a]) {
+            g_cam.drift[a] = (c[a] - g_cam.cur[a]) + (fbNew - g_cam.fb[a]);
+            g_cam.sTarget[a] += g_cam.drift[a];
+        }
         g_cam.fb[a] = fbNew;
     }
     g_cam.prev[0] = fresh ? c[0] : g_cam.cur[0];
@@ -514,7 +563,12 @@ void SampleCamera() {
 // to (held screen position - SNAPPED player term): staircase and ramp step in the same
 // instant, the sum is exact, and the background inherits a scroll in whole RT pixels - the
 // finest motion the snapped world can show anyway.
-void PreviewCamera() {
+//
+// The drift sTarget took at the last real frame (camera easing in or out behind him, a room
+// edge clamp) is carried on across the frame by alpha, the player's own 60 Hz fraction, so it
+// arrives smoothly instead of as one step. A clamp that starts mid-frame still overshoots
+// for part of that one frame: nothing here knows the room's limits in advance.
+void PreviewCamera(float alpha) {
     if (!g_cam.valid) return;
     float* c = CamField();
     if (!c) return;
@@ -535,7 +589,10 @@ void PreviewCamera() {
                 g_cam.sTarget[a] = g_cam.cur[a]
                                  + (s != 0.0f ? floorf(g_cam.fb[a] * s + 0.5f) / s
                                               : g_cam.fb[a]);
-            c[a] = g_cam.sTarget[a] - snapFp;
+            c[a] = g_cam.sTarget[a] + alpha * g_cam.drift[a] - snapFp;
+        } else if (!player && d * d > kScrollEpsSq) {
+            // Nobody to lock to (several players): carry the camera's own last 60 Hz step.
+            c[a] = g_cam.cur[a] + alpha * d;
         } else {
             c[a] = g_cam.cur[a];
         }
@@ -573,6 +630,8 @@ struct SceneTrack {
 };
 SceneTrack g_trans = {}, g_menu = {};
 bool g_sceneMoving = false;   // read by the pacing: continuous motion while the world is frozen
+// Only meaningful while previews run: a fault turns them off and leaves the flag at its last value.
+bool SceneMoving() { return g_previewEnabled && g_sceneMoving; }
 
 uint8_t* RoomTransitionObj() {
     const uintptr_t game = GameObj();
@@ -715,17 +774,95 @@ void DiagDump(bool realFrame, float a30, float a60) {
         g_playerRenderDelta[0], g_playerRenderDelta[1], a30, a60);
 }
 
-// Byte-for-byte what the engine does at 0x9551F0 before an authoritative tick.
+// Mods move entities from render callbacks too: Detailed Lemegeton Sprites puts each item
+// icon (an effect) on its wisp from the wisp's render callback. Vanilla keeps such a write,
+// since its real frames are drawn without a preview. Ours never are, so the rollback threw
+// every such move away and the icon stayed where it spawned - at the door it came in by.
+// To tell a foreign write from our own preview, remember what each preview left in Position;
+// whatever moved it since then was put there by someone else. Such an entity is shown where it
+// was last put rather than slid between samples (see Track::put), and the move made in the
+// frame after a logic tick becomes its authoritative position, as written: vanilla draws that
+// frame without a preview and keeps what a render writes there, and drops the rest. Only for an
+// entity the engine does not move itself: there a mod pinning it to a position it stored at
+// the update would be carried ahead each time, and the entity would creep. The cost: a mod
+// that nudges a still entity a little from every render moves it once per rendered frame.
+struct Shown {
+    uintptr_t entity;
+    uint32_t fingerprint;
+    uint32_t epoch;         // valid only in the preview window it was written in
+    float pos[2];
+};
+constexpr uint32_t kShownSlots = 4096;
+Shown g_shown[kShownSlots] = {};
+uint32_t g_shownEpoch = 1;   // bumped by every rollback, which empties the table at once
+bool g_keepRenderMoves = false;   // the last render was the frame after a logic tick
+
+// The table is only ever filled within one epoch, so a probe chain has no holes: the first
+// slot of an older epoch ends the search.
+Shown* FindShown(uintptr_t e, bool create) {
+    uint32_t i = uint32_t((e >> 4) * 2654435761u) & (kShownSlots - 1);
+    for (uint32_t probe = 0; probe < 32; ++probe, i = (i + 1) & (kShownSlots - 1)) {
+        Shown& s = g_shown[i];
+        if (s.epoch != g_shownEpoch) {
+            if (!create) return nullptr;
+            s.entity = e;
+            s.epoch = g_shownEpoch;
+            return &s;
+        }
+        if (s.entity == e) return &s;
+    }
+    return nullptr;
+}
+
+// Position moved since our last preview of this same entity: the displacement, else false.
+bool ForeignMove(const Shown* s, uintptr_t e, float d[2]) {
+    if (!s || s->fingerprint != Fingerprint(e)) return false;
+    const auto* vel = reinterpret_cast<const float*>(e + isaac::kEntVelocity);
+    if (vel[0] != 0.0f || vel[1] != 0.0f) return false;
+    const auto* pos = reinterpret_cast<const uint32_t*>(e + isaac::kEntPosition);
+    const auto* was = reinterpret_cast<const uint32_t*>(s->pos);
+    if (pos[0] == was[0] && pos[1] == was[1]) return false;
+    const auto* p = reinterpret_cast<const float*>(pos);
+    d[0] = p[0] - s->pos[0];
+    d[1] = p[1] - s->pos[1];
+    return true;
+}
+
+// What the engine does at 0x9551F0 before an authoritative tick, plus keeping moves made
+// during the render (see Shown).
 void RollbackPreviews() {
     ForEachEntity([](uintptr_t e) {
         if (*reinterpret_cast<uint8_t*>(e + isaac::kEntPreviewFlag)) {
-            *reinterpret_cast<uint32_t*>(e + isaac::kEntPosition) =
-                *reinterpret_cast<uint32_t*>(e + isaac::kEntPosBackup);
-            *reinterpret_cast<uint32_t*>(e + isaac::kEntPosition + 4) =
-                *reinterpret_cast<uint32_t*>(e + isaac::kEntPosBackup + 4);
+            auto* pos = reinterpret_cast<float*>(e + isaac::kEntPosition);
+            const auto* backup = reinterpret_cast<const float*>(e + isaac::kEntPosBackup);
+            float d[2] = {0.0f, 0.0f};
+            const bool moved = ForeignMove(FindShown(e, false), e, d);
+            Track* t = FindTrack(e, false);
+            if (t && (t->stamp != g_trackStamp || t->fingerprint != Fingerprint(e))) t = nullptr;
+            if (moved && t) {   // where it is shown from now on (see PreviewPass)
+                t->put[0] = pos[0]; t->put[1] = pos[1];
+                t->putStamp = g_trackStamp;
+            }
+            if (moved && g_keepRenderMoves) {
+                // Kept as written, as vanilla keeps it (pos already holds it). The track
+                // moves with it, as in PreviewPass, or the next preview would draw the entity
+                // at its old place and slide it across over a tick.
+                d[0] = pos[0] - backup[0];
+                d[1] = pos[1] - backup[1];
+                if (t) {
+                    t->prev[0] += d[0]; t->prev[1] += d[1];
+                    t->cur[0]  += d[0]; t->cur[1]  += d[1];
+                }
+            } else {
+                *reinterpret_cast<uint32_t*>(e + isaac::kEntPosition) =
+                    *reinterpret_cast<const uint32_t*>(e + isaac::kEntPosBackup);
+                *reinterpret_cast<uint32_t*>(e + isaac::kEntPosition + 4) =
+                    *reinterpret_cast<const uint32_t*>(e + isaac::kEntPosBackup + 4);
+            }
             *reinterpret_cast<uint8_t*>(e + isaac::kEntPreviewFlag) = 0;
         }
     });
+    ++g_shownEpoch;
     RollbackCamera();
     RollbackScene();
 }
@@ -743,18 +880,77 @@ void RollbackPreviews() {
 void PreviewPass(float worldAlpha, float playerAlpha) {
     g_playerRenderDelta[0] = g_playerRenderDelta[1] = 0.0f;   // no player found -> camera holds
     g_playerEnt = 0;                                          // re-stashed below if he exists
-    ForEachEntity([&](uintptr_t e) {
+
+    // Players this pass, with the sub-frame move each was given, for what is welded to them.
+    struct Shift { uintptr_t e; float d[2]; float tick[2]; bool tracked; };
+    Shift players[8];
+    int playerCount = 0;
+
+    auto preview = [&](uintptr_t e, bool playerPass) {
         if (*reinterpret_cast<uint64_t*>(e + isaac::kEntFlags) & isaac::kFlagNoInterpolate)
             return;
+        const uint32_t type = *reinterpret_cast<uint32_t*>(e + isaac::kEntType);
+        if ((type == 1) != playerPass) return;
 
         auto* pos     = reinterpret_cast<float*>(e + isaac::kEntPosition);
         auto* backup  = reinterpret_cast<float*>(e + isaac::kEntPosBackup);
         auto* applied = reinterpret_cast<uint8_t*>(e + isaac::kEntPreviewFlag);
 
-        // First preview since the last authoritative tick owns the backup.
-        if (!*applied) { backup[0] = pos[0]; backup[1] = pos[1]; *applied = 1; }
+        // Only an entry we wrote in this window says what we showed. The engine's own
+        // interpolation phase also leaves a preview applied, with nothing of ours to compare.
+        Shown* shown = FindShown(e, false);
+        const Shown* ours = shown;
+        if (!shown) shown = FindShown(e, true);
+        Track* t = FindTrack(e, false);
+        // Only a history from the most recent tick, belonging to this very entity, may be
+        // used. Anything else means the entity is new or the slot was recycled, and the
+        // right answer is to leave it exactly where the engine put it.
+        if (t && (t->stamp != g_trackStamp || t->fingerprint != Fingerprint(e))) t = nullptr;
 
-        if (*reinterpret_cast<uint32_t*>(e + isaac::kEntType) == 1) {
+        bool placed = false;   // a mod put it somewhere during the last render
+        // First preview since the last authoritative tick owns the backup.
+        if (!*applied) {
+            backup[0] = pos[0]; backup[1] = pos[1]; *applied = 1;
+        } else {
+            // Something moved it during the last render (see Shown). That move is kept as
+            // vanilla keeps one; either way it is where the entity is shown from now on.
+            float d[2];
+            if (ForeignMove(ours, e, d)) {
+                placed = true;
+                if (t) {
+                    t->put[0] = pos[0]; t->put[1] = pos[1];
+                    t->putStamp = g_trackStamp;
+                }
+                if (g_keepRenderMoves) {
+                    // Kept as written: vanilla's frame after the tick shows the authoritative
+                    // position and keeps what the mod writes there. We may have shown where
+                    // the mod last put it instead, so a delta from what we showed would drift.
+                    d[0] = pos[0] - backup[0]; d[1] = pos[1] - backup[1];
+                    backup[0] = pos[0]; backup[1] = pos[1];
+                    if (t) {
+                        t->prev[0] += d[0]; t->prev[1] += d[1];
+                        t->cur[0]  += d[0]; t->cur[1]  += d[1];
+                    }
+                }
+            }
+        }
+
+        // A laser or knife attached to a player that moved with him over the last tick (a
+        // Brimstone beam, a held knife or club) gets his sub-frame move, not the slide a tick
+        // behind him. Parent is only compared with this pass's players, never followed.
+        const Shift* welded = nullptr;
+        if ((type == 7 || type == 8) && t && !placed) {
+            const uintptr_t parent = *reinterpret_cast<uintptr_t*>(e + isaac::kEntParent);
+            for (int i = 0; i < playerCount; ++i) {
+                if (players[i].e != parent || !players[i].tracked) continue;
+                const float ex = (t->cur[0] - t->prev[0]) - players[i].tick[0];
+                const float ey = (t->cur[1] - t->prev[1]) - players[i].tick[1];
+                if (ex * ex + ey * ey < 0.01f) welded = &players[i];
+                break;
+            }
+        }
+
+        if (type == 1) {
             g_playerEnt = e;
             // The player: predict, so that input stays immediate. His own second
             // integrator pass means the window here is 1/60 s, not a whole tick.
@@ -764,26 +960,56 @@ void PreviewPass(float worldAlpha, float playerAlpha) {
             const auto* vel = reinterpret_cast<float*>(e + isaac::kEntVelocity);
             pos[0] = backup[0] + step * vel[0];
             pos[1] = backup[1] + step * vel[1];
-            // Hand the camera the exact sub-frame move so it can keep the player screen-locked.
+            // For the Diag dump.
             g_playerRenderDelta[0] = pos[0] - backup[0];
             g_playerRenderDelta[1] = pos[1] - backup[1];
-            return;
+            if (playerCount < 8) {
+                Shift& p = players[playerCount++];
+                p.e = e;
+                p.d[0] = pos[0] - backup[0]; p.d[1] = pos[1] - backup[1];
+                p.tracked = t != nullptr;
+                p.tick[0] = t ? t->cur[0] - t->prev[0] : 0.0f;
+                p.tick[1] = t ? t->cur[1] - t->prev[1] : 0.0f;
+            }
+        } else if (placed) {
+            // Leave it where the mod put it.
+        } else if (t && t->putStamp && g_trackStamp - t->putStamp <= 1) {
+            // A mod places this one from a render callback (Detailed Lemegeton Sprites puts its
+            // item icons on their wisps). Its samples only follow those moves once per tick, so
+            // a slide between them lags and steps whenever the game draws the entity before the
+            // callback moves it. Where the mod last put it is at most one frame old.
+            pos[0] = t->put[0]; pos[1] = t->put[1];
+        } else if (welded) {
+            pos[0] = backup[0] + welded->d[0];
+            pos[1] = backup[1] + welded->d[1];
+        } else if (t) {
+            // Everyone else: slide between two positions that both actually happened.
+            pos[0] = t->prev[0] + worldAlpha * (t->cur[0] - t->prev[0]);
+            pos[1] = t->prev[1] + worldAlpha * (t->cur[1] - t->prev[1]);
+        } else {
+            // No history: show the authoritative position, including a move kept above.
+            pos[0] = backup[0]; pos[1] = backup[1];
         }
 
-        // Everyone else: slide between two positions that both actually happened.
-        const Track* t = FindTrack(e, false);
-        // Only a history from the most recent tick, belonging to this very entity, may be
-        // used. Anything else means the entity is new or the slot was recycled, and the
-        // right answer is to leave it exactly where the engine put it.
-        if (!t || t->stamp != g_trackStamp || t->fingerprint != Fingerprint(e)) return;
-        pos[0] = t->prev[0] + worldAlpha * (t->cur[0] - t->prev[0]);
-        pos[1] = t->prev[1] + worldAlpha * (t->cur[1] - t->prev[1]);
-    });
+        if (shown) {
+            shown->fingerprint = Fingerprint(e);
+            shown->pos[0] = pos[0];
+            shown->pos[1] = pos[1];
+        }
+    };
+    ForEachEntity([&](uintptr_t e) { preview(e, true); });
+    ForEachEntity([&](uintptr_t e) { preview(e, false); });
+
+    // More than one player (co-op, Jacob and Esau, Tainted Forgotten): the engine camera follows
+    // a point between them, not any one of them, so the scroll follows the camera itself (see
+    // PreviewCamera). Judging whether they move alike flips with a player pushing into a wall,
+    // whose velocity is not his movement, and every flip tore the picture.
+    if (playerCount > 1) g_playerEnt = 0;
 
     // The scroll offset rides the player's timeline (extrapolated), so it is advanced on
     // real frames too: the drawn frame has to follow the same rule as the intermediate
     // ones, or the locked player would step once per 60 Hz refresh.
-    PreviewCamera();
+    PreviewCamera(playerAlpha);
 
     // The slide follows its own step clock, the menu camera the 60 Hz frame. The frame alpha
     // is computed here rather than taken from playerAlpha, which is deliberately zero while
@@ -795,8 +1021,8 @@ void PreviewPass(float worldAlpha, float playerAlpha) {
     }
 }
 
-// Called right after an authoritative tick, when positions are real and no preview is
-// applied. Today's position becomes the far end of the next interval; yesterday's becomes
+// Called once per tick, on the call after the logic pass (see the hook for what that holds
+// with the engine's own Interpolation option on). Today's position becomes the far end of the next interval; yesterday's becomes
 // the near end.
 void SampleTracks() {
     ++g_trackStamp;
@@ -839,6 +1065,7 @@ struct Profile {
 } g_prof;
 
 double g_prevEntry = 0.0;
+int g_hitchLines = 0;   // [hitch] lines in the current stat window
 double g_lastUpd = 0.0;   // the engine update that ran last, for the hitch line
 constexpr double kLongFrame = 0.020;   // 20 ms: a visible hitch at any refresh rate
 
@@ -990,7 +1217,7 @@ int __cdecl HookedUpdateWrapper() {
     // their own that we preview (see scene motion). While either is moving the loop keeps
     // its full rate; a frozen clock alone no longer decides.
     int targetFps = g_cfg.maxFps;
-    if (!g_worldAdvancing && !g_sceneMoving && g_frozenSince > 0.0 && Now() - g_frozenSince > 0.25)
+    if (!g_worldAdvancing && !SceneMoving() && g_frozenSince > 0.0 && Now() - g_frozenSince > 0.25)
         if (targetFps == 0 || targetFps > 60) targetFps = 60;
 
     if (targetFps > 0) {
@@ -1015,18 +1242,22 @@ int __cdecl HookedUpdateWrapper() {
         if (iter > g_prof.iterMax) g_prof.iterMax = iter;
         if (iter > kLongFrame) {
             ++g_prof.longFrames;
-            // A hitch is worth naming individually - this is what room entry looks like.
-            Log("[hitch] %.1f ms  (last engine update %.1f ms, our passes %.2f ms, %u entities)",
-                iter * 1000.0, g_lastUpd * 1000.0, g_prof.ourMax * 1000.0, EntityCount());
+            // A hitch is worth naming individually - this is what room entry looks like. Only
+            // one well above the usual frame, though, and a few per second: at a 30-45 FPS
+            // limit (Steam Deck) every frame is over 20 ms and would flood the log.
+            const double usual = g_prof.iters ? g_prof.iterSum / g_prof.iters : 0.0;
+            if (iter > 2.0 * usual && g_hitchLines < 5) {
+                ++g_hitchLines;
+                Log("[hitch] %.1f ms  (last engine update %.1f ms, our passes up to %.2f ms this "
+                    "second, %u entities)",
+                    iter * 1000.0, g_lastUpd * 1000.0, g_prof.ourMax * 1000.0, EntityCount());
+            }
         }
         ++g_prof.iters;
     }
     g_prevEntry = now;
 
     if (now >= g_statWindow + 1.0) {
-        // EnableInterpolation is logged here rather than at init: options.ini is parsed
-        // some time after g_Manager exists, so an init-time read reports a zero that
-        // means "not loaded yet", not "disabled".
         const double iterAvg = g_prof.iters   ? g_prof.iterSum / g_prof.iters   : 0.0;
         const double updAvg  = g_prof.updates ? g_prof.updSum  / g_prof.updates : 0.0;
         const double ourAvg  = g_prof.iters   ? g_prof.ourSum  / g_prof.iters   : 0.0;
@@ -1061,7 +1292,7 @@ int __cdecl HookedUpdateWrapper() {
             " engine-upd avg %.2f max %.1f | render~%.2f | ours avg %.3f max %.2f |"
             " ents<=%u | hitches %u",
             (unsigned long long)g_loopFrames, (unsigned long long)g_wrapperCalls,
-            g_worldAdvancing ? "moving" : (g_sceneMoving ? "frozen+scene" : "frozen"), vsync ? "ON" : "off",
+            g_worldAdvancing ? "moving" : (SceneMoving() ? "frozen+scene" : "frozen"), vsync ? "ON" : "off",
             iterAvg * 1000.0, g_prof.iterMax * 1000.0,
             updAvg * 1000.0, g_prof.updMax * 1000.0,
             renderAvg * 1000.0,
@@ -1079,6 +1310,7 @@ int __cdecl HookedUpdateWrapper() {
         g_loopFrames = g_wrapperCalls = 0;
         g_prof = Profile{};
         g_statWindow = now;
+        g_hitchLines = 0;
     }
 
     if (now < g_nextWrapper) {
@@ -1109,6 +1341,7 @@ int __cdecl HookedUpdateWrapper() {
             g_prof.ourSum += ours;
             if (ours > g_prof.ourMax) g_prof.ourMax = ours;
         }
+        g_keepRenderMoves = false;   // the render below has a preview applied, as in vanilla
         if (g_cfg.diag)
             DiagDump(false, Clamp01((now - g_lastTickTime) / kTickPeriod),
                      Clamp01((now - g_lastWrapperTime) / kWrapperPeriod));
@@ -1147,11 +1380,16 @@ int __cdecl HookedUpdateWrapper() {
 
     g_lastWrapperTime = now;
 
-    // An authoritative tick is every second wrapper call: the one that rolls previews
-    // back and runs the real 30 Hz logic. Only there does it make sense to ask whether
-    // the world actually moved, since the gameplay clock ticks once per logic pass.
+    // An authoritative tick is every second wrapper call. Whether the world actually moved
+    // is asked once per pair, since the gameplay clock ticks once per logic pass.
     const uint32_t counter = FrameCounter();
-    const bool logicPhase = (counter & 1) != 0;     // this call lands on even -> logic
+    // Manager::Update runs Game::Update when the counter is even on entry and the engine's
+    // half-step preview when it is odd. This flag marks the odd call: the one after the
+    // logic, when the tick's positions (and the player's second pass) are complete.
+    const bool logicPhase = (counter & 1) != 0;
+    // Vanilla draws the frame after Game::Update without a preview and keeps what a render
+    // moves there; the frame after the half-step is previewed and its moves rolled back.
+    g_keepRenderMoves = !logicPhase;
     if (logicPhase) {
         g_lastTickTime = now;
         const uint32_t gameFrame = GameFrame();
@@ -1181,8 +1419,10 @@ int __cdecl HookedUpdateWrapper() {
 
     if (g_previewEnabled) {
         __try {
-            // Positions are authoritative only here: right after the logic pass, before
-            // anything previews them again. Sampled unconditionally — during a cutscene
+            // Sampled once per tick, on the call after the logic pass. With the game's own
+            // Interpolation option on, that call has just applied the engine's half-step
+            // preview, so the samples run half a step ahead of the authoritative positions
+            // (the same offset vanilla draws on that frame). Sampled unconditionally — during a cutscene
             // or transition the gameplay clock stands still while sprites and entities
             // may well keep moving, and skipping the sample would freeze them solid.
             if (logicPhase) SampleTracks();
@@ -1337,16 +1577,27 @@ bool InstallWrapperHook() {
 // this block, so the game still exits cleanly.
 bool RemoveFrameLimiter17() {
     static const uint8_t kFlagTest[] = {0x84, 0xDB, 0x75, 0x10};
-    static const uint8_t kVsyncJnz[] = {0x0F, 0x85, 0xD0, 0xFE, 0xFF, 0xFF};
+    static const uint8_t kVsyncJnz[] = {0x0F, 0x85};
     if (!Expect(isaac::kLimiterFlagTest, kFlagTest, sizeof kFlagTest, "limiter flag test")) return false;
     if (!Expect(isaac::kLimiterVsyncJnz, kVsyncJnz, sizeof kVsyncJnz, "limiter vsync branch")) return false;
+
+    // The branch goes back to the loop head; its distance (-0x130 on 17/20) is read rather
+    // than assumed, so a build whose loop body changed size still patches by signature.
+    int32_t rel = 0;
+    memcpy(&rel, Addr(isaac::kLimiterVsyncJnz) + 2, sizeof rel);
+    if (rel >= 0 || rel < -0x4000) {
+        Log("[warn] limiter vsync branch does not jump back to a loop head (rel %d)", rel);
+        return false;
+    }
 
     static const uint8_t kNops[] = {0x90, 0x90, 0x90, 0x90};
     if (!Poke(isaac::kLimiterFlagTest, kNops, sizeof kNops)) return false;
 
-    // jmp 0x931231 : rel32 = 0x931231 - (0x93135B + 5) = -0x12F
-    static const uint8_t kJmpLoopHead[] = {0xE9, 0xD1, 0xFE, 0xFF, 0xFF, 0x90};
-    return Poke(isaac::kLimiterVsyncJnz, kJmpLoopHead, sizeof kJmpLoopHead);
+    // jmp to the same target: the jmp is one byte shorter than the jnz, so rel32 grows by one.
+    uint8_t jmp[6] = {0xE9, 0, 0, 0, 0, 0x90};
+    const int32_t jrel = rel + 1;
+    memcpy(jmp + 1, &jrel, sizeof jrel);
+    return Poke(isaac::kLimiterVsyncJnz, jmp, sizeof jmp);
 }
 
 // 1.9.7.12 pacing is a different shape - no vsync flag test in main. After the render the
@@ -1588,11 +1839,18 @@ std::unordered_set<uint64_t> g_knownFiles;         // every name seen in a liste
 constexpr uint64_t kFnvBasis = 14695981039346656037ull;
 
 // 64-bit FNV-1a, case-folded, '/' read as '\'. 64 bits so that a collision - which would
-// report an existing file as missing, a silently absent sprite - is out of reach.
+// report an existing file as missing, a silently absent sprite - is out of reach. Letters
+// beyond ASCII are folded too (to upper case, as NTFS compares), or a Cyrillic or accented
+// name differing only in case would be missing, where Windows and Wine both find it.
 uint64_t HashMoreW(uint64_t h, const wchar_t* s, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         wchar_t c = s[i];
         if (c >= L'A' && c <= L'Z') c += 32;
+        else if (c >= 0x80) {
+            wchar_t up = c;   // kernel32 only: this DLL loads too early to pull in user32
+            if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, &c, 1, &up, 1, nullptr, nullptr, 0) == 1)
+                c = up;
+        }
         if (c == L'/') c = L'\\';
         h = (h ^ uint64_t(c)) * 1099511628211ull;
     }
@@ -1666,35 +1924,23 @@ void SetGameErrnoNoEnt() {
     }
 }
 
-bool Cacheable(const char* path) {
-    // Cheap case-insensitive substring test; only resource lookups qualify.
-    for (const char* p = path; *p; ++p) {
-        if ((p[0] == 'r' || p[0] == 'R') && _strnicmp(p, "resources", 9) == 0) return true;
-        if ((p[0] == 'm' || p[0] == 'M') && _strnicmp(p, "mods", 4) == 0) return true;
-    }
-    return false;
-}
-
+bool CacheableW(const wchar_t* p);
 BOOL WINAPI HookedGetFileAttrExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID out);
 
 // _access is answered by the same cache as GetFileAttributesExW below. It used to keep a
 // table of its own, which by its own measurement never hit: every path is asked once, and
 // only the folder cache can answer that. Write-access checks still go to the kernel.
 int __cdecl HookedAccess(const char* path, int mode) {
-    if (!path || (mode & 2) || !Cacheable(path)) return g_realAccess(path, mode);
+    if (!path || (mode & 2)) return g_realAccess(path, mode);
     wchar_t wide[MAX_PATH];
-    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH)) return g_realAccess(path, mode);
+    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH) || !CacheableW(wide))
+        return g_realAccess(path, mode);
     WIN32_FILE_ATTRIBUTE_DATA d;
     if (HookedGetFileAttrExW(wide, GetFileExInfoStandard, &d)) return 0;
     SetGameErrnoNoEnt();
     return -1;
 }
 
-// Read the current value of one import slot without touching it. What sits in the slot
-// is the only truth about where a call through it goes: REPENTOGON, for one, rewrites
-// the game's whole Lua import table to point at its own Lua 5.4, and resolving the
-// "real" function from the original DLL's export table would then hand us a function
-// of the wrong Lua runtime.
 // Calls f(slot) for every import of funcName in the module at base, from dllName only, or
 // from any DLL when dllName is null. Every import-table walk in this file goes through here.
 template <typename F>
@@ -1762,10 +2008,26 @@ struct AttrEntry {
 };
 std::unordered_map<uint64_t, AttrEntry> g_attrs;   // under g_fileLock
 
+// Resource lookups only: a path with a folder named resources or resources-<something>
+// (resources-dlc3) in it, the game's or a mod's. Not the rest of a mod's folder: disable.it
+// there is written while the game runs, from the Mods menu. The match is a whole folder
+// name below the game folder, so neither a mod called "better resources" nor a library at
+// D:\Resources\... drags whole mod folders in. A path ending in a separator names a folder,
+// which no listing holds as a file.
+wchar_t g_gameDirW[MAX_PATH] = L"";   // with its trailing separator; set by InstallFileCache
+size_t g_gameDirLen = 0;
+
+bool IsSepW(wchar_t c) { return c == L'\\' || c == L'/'; }
+
 bool CacheableW(const wchar_t* p) {
-    for (; *p; ++p)
-        if ((*p == L'r' || *p == L'R') && _wcsnicmp(p, L"resources", 9) == 0) return true;
-        else if ((*p == L'm' || *p == L'M') && _wcsnicmp(p, L"mods", 4) == 0) return true;
+    const size_t n = wcslen(p);
+    if (n == 0 || IsSepW(p[n - 1])) return false;
+    size_t i = 0;
+    if (g_gameDirLen && n > g_gameDirLen && _wcsnicmp(p, g_gameDirW, g_gameDirLen) == 0) i = g_gameDirLen;
+    for (; i + 9 < n; ++i)
+        if ((i == 0 || IsSepW(p[i - 1])) && _wcsnicmp(p + i, L"resources", 9) == 0
+            && (IsSepW(p[i + 9]) || p[i + 9] == L'-'))
+            return true;
     return false;
 }
 
@@ -1853,6 +2115,12 @@ int HookImportEverywhere(const char* funcName, void* replacement, void** origina
 }
 
 bool InstallFileCache() {
+    {
+        const DWORD n = GetModuleFileNameW(nullptr, g_gameDirW, MAX_PATH);
+        wchar_t* slash = (n && n < MAX_PATH) ? wcsrchr(g_gameDirW, L'\\') : nullptr;
+        if (slash) { slash[1] = 0; g_gameDirLen = size_t(slash + 1 - g_gameDirW); }
+        else g_gameDirW[0] = 0;
+    }
     // Our CRT is a separate instance from the game's, so setting our own errno would be
     // invisible to the caller. Resolve theirs. Every _access caller we know of checks the
     // return value, so this is belt-and-braces rather than load-bearing.
@@ -1889,16 +2157,17 @@ bool InstallFileCache() {
 
     // _access from ucrtbase is the real implementation (HookImport only swaps the exe's one
     // slot, never ucrtbase's internals), so its IAT original is safe to keep.
-    if (void* a = HookImport("api-ms-win-crt-filesystem-l1-1-0.dll", "_access",
-                             reinterpret_cast<void*>(&HookedAccess)))
-        g_realAccess = reinterpret_cast<AccessFn>(a);
+    void* const a = HookImport("api-ms-win-crt-filesystem-l1-1-0.dll", "_access",
+                               reinterpret_cast<void*>(&HookedAccess));
+    if (a) g_realAccess = reinterpret_cast<AccessFn>(a);
 
     // Patch every module's slot. We deliberately do NOT adopt its "original" as g_real: that
     // original can be the kernel32 stub above, which routes straight back into this hook.
     const int n = HookImportEverywhere("GetFileAttributesExW",
                                        reinterpret_cast<void*>(&HookedGetFileAttrExW), nullptr);
 
-    Log("file cache: GetFileAttributesExW patched in %d import slots", n);
+    Log("file cache: GetFileAttributesExW patched in %d import slots, _access %s", n,
+        a ? "hooked" : "not imported by the game");
     return g_realGetFileAttrExW != nullptr;
 }
 
@@ -2233,9 +2502,9 @@ bool InstallOverlay() {
 // pass through untouched. Mod Lua therefore runs exactly 60 times per second, in vanilla
 // order, against vanilla game state — the invariant is restored, not worked around.
 //
-// Known cost until the overlay layer lands: what mods DRAW inside those callbacks exists
-// only on real frames, so mod graphics flicker at high fps. LuaVanillaCadence=0 trades
-// back: smooth mod graphics, triple Lua cost, render-callback logic runs fast again.
+// What mods DRAW inside those callbacks exists only on real frames; the overlay layer (see
+// EnsureOverlay) keeps it on screen in between. LuaVanillaCadence=0 runs Lua on every
+// frame instead: triple Lua cost, and render-callback logic runs fast again.
 //
 // Not covered: lua_resume (coroutines). The engine's callback dispatch does not use it.
 using LuaGettopFn  = int (__cdecl*)(void*);
@@ -2289,7 +2558,7 @@ bool RawGlobals() {
 // Pushes the global's value (in raw mode with the globals table under it) and returns its
 // type. Callers restore the stack top afterwards, as they always did.
 int GetGlobal(void* L, const char* name) {
-    if (!RawGlobals()) return GetGlobal(L, name);
+    if (!RawGlobals()) return g_luaGetGlobal ? g_luaGetGlobal(L, name) : 0;   // 0: nil
     g_luaRawGetI(L, kLuaRegistryIndex, kLuaRidxGlobals);
     g_luaPushStr(L, name);
     return g_luaRawGet(L, -2);
@@ -2297,7 +2566,10 @@ int GetGlobal(void* L, const char* name) {
 
 // Pops the value on top of the stack into the global, like lua_setglobal.
 void SetGlobal(void* L, const char* name) {
-    if (!RawGlobals()) { SetGlobal(L, name); return; }
+    if (!RawGlobals()) {
+        if (g_luaSetGlobal) g_luaSetGlobal(L, name); else g_luaSettop(L, -2);
+        return;
+    }
     g_luaRawGetI(L, kLuaRegistryIndex, kLuaRidxGlobals);   // v G
     g_luaPushStr(L, name);                                  // v G k
     g_luaPushValue(L, -3);                                  // v G k v
@@ -2367,8 +2639,11 @@ LONG g_publishedIntermediate = -1;
 
 // ---- settings bridge ----------------------------------------------------------------
 // The in-game menu (the Workshop item) talks to the DLL through these globals:
-//   HIGH_FPS_SETTINGS  ours: "MaxFps=280;Vrr=1;ShowFps=0;LuaOverlay=1;LuaOverlayNow=1",
-//                      the stored player settings and whether the overlay runs right now
+//   HIGH_FPS_SETTINGS  ours: "MaxFps=280;Vrr=1;ShowFps=0;LuaOverlay=1;LuaOverlayNow=1;
+//                      UpdateNotice=1": the stored player settings, one key for each one
+//                      this DLL knows, and LuaOverlayNow: the LuaOverlay setting this
+//                      session started with, so the menu can tell a pending change
+//                      (REPENTOGON or a fault may still keep the overlay off)
 //   HIGH_FPS_SET       the menu's: "Key=Value;" pairs. Applied, saved, set back to nil.
 //   HIGH_FPS_MAXFPS    any mod's temporary cap (the menu sets 60 while a menu is open).
 //                      Not saved; nil = the player's limit. VRR applies on top.
@@ -2405,6 +2680,9 @@ void ApplySettingsRequest(const char* req) {
             } else if (!strcmp(key, "ShowFps")) {
                 g_cfg.showFps = v != 0;
                 SaveSetting("ShowFps", g_cfg.showFps);
+            } else if (!strcmp(key, "UpdateNotice")) {
+                g_cfg.updateNotice = v != 0;
+                SaveSetting("UpdateNotice", g_cfg.updateNotice);
             } else if (!strcmp(key, "LuaOverlay")) {
                 g_cfg.savedLuaOverlay = v != 0;
                 SaveSetting("LuaOverlay", g_cfg.savedLuaOverlay);
@@ -2444,7 +2722,10 @@ void PollSettings(void* L) {
         if (const char* s = g_luaToLString(L, -1, nullptr)) {
             char* end = nullptr;
             const double d = strtod(s, &end);
-            if (end != s) { limit = ClampFps(long(d)); overridden = true; }
+            if (end != s && d == d) {   // d == d: not NaN
+                limit = d >= kMaxFps ? kMaxFps : ClampFps(d <= 0 ? 0 : long(d));
+                overridden = true;
+            }
         }
     }
     g_luaSettop(L, top);
@@ -2463,9 +2744,10 @@ void PollSettings(void* L) {
     if (g_settingsDirty && g_luaPushStr) {
         g_settingsDirty = false;
         char text[128];
-        _snprintf(text, sizeof text, "MaxFps=%d;Vrr=%d;ShowFps=%d;LuaOverlay=%d;LuaOverlayNow=%d",
+        _snprintf(text, sizeof text,
+                  "MaxFps=%d;Vrr=%d;ShowFps=%d;LuaOverlay=%d;LuaOverlayNow=%d;UpdateNotice=%d",
                   g_cfg.limit, int(g_cfg.vrr), int(g_cfg.showFps), int(g_cfg.savedLuaOverlay),
-                  int(g_cfg.luaOverlay && !g_overlayFailed));
+                  int(g_cfg.startLuaOverlay), int(g_cfg.updateNotice));
         text[sizeof text - 1] = 0;
         g_luaPushStr(L, text);
         SetGlobal(L, "HIGH_FPS_SETTINGS");
@@ -2595,6 +2877,9 @@ void PublishPresence(void* L) {
         if (g_luaPushStr) {
             g_luaPushStr(L, HIGHFPS_UPSTREAM_VERSION);
             SetGlobal(L, "HIGH_FPS_VERSION");
+            // This fork's own release, for the Workshop item's update notice. Absent before 1.1.0.
+            g_luaPushStr(L, HIGHFPS_VERSION);
+            SetGlobal(L, "HIGH_FPS_BUILD");
             g_luaPushStr(L, StatusText(status));
             SetGlobal(L, "HIGH_FPS_STATUS");
         }
@@ -2858,24 +3143,36 @@ bool ResolveBySignature(bool haveTable) {
     const uintptr_t delta = g_base - isaac::kImageBase;
     static uintptr_t value[kSignatureCount];
     static bool ok[kSignatureCount];
+    static int matches[kSignatureCount];
     bool groupOk[Sig::kGroups] = {true, true, true, true};
 
-    for (int i = 0; i < kSignatureCount; ++i) {
-        const Sig::Entry& e = kSignatures[i];
-        const uint8_t* hit = nullptr;
-        const int n = ScanPattern(text, len, pats[i], e.kind == Sig::Witness ? 1 : 2, &hit);
-        ok[i] = e.kind == Sig::Witness ? n >= 1 : n == 1;
-        value[i] = 0;
-        if (ok[i] && e.kind == Sig::Addr)
-            value[i] = reinterpret_cast<uintptr_t>(hit) - delta + e.at;
-        if (ok[i] && e.kind == Sig::Abs32)
-            value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at) - delta;
-        if (ok[i] && e.kind == Sig::Disp32)
-            value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at);
-        if (!ok[i]) {
-            groupOk[e.group] = false;
-            Log("[sig] %s: %s", e.name, n == 0 ? "no match" : "more than one match");
+    // The Steam stub decrypts .text in place while we run, and the first pattern showing up
+    // does not prove the rest has. A pattern with no match is therefore retried for a few
+    // seconds before it counts; only then does a feature (or the whole mod) go off.
+    for (int attempt = 0;; ++attempt) {
+        bool missing = false;
+        for (int i = 0; i < kSignatureCount; ++i) {
+            const Sig::Entry& e = kSignatures[i];
+            const uint8_t* hit = nullptr;
+            const int n = ScanPattern(text, len, pats[i], e.kind == Sig::Witness ? 1 : 2, &hit);
+            matches[i] = n;
+            ok[i] = e.kind == Sig::Witness ? n >= 1 : n == 1;
+            value[i] = 0;
+            if (ok[i] && e.kind == Sig::Addr)
+                value[i] = reinterpret_cast<uintptr_t>(hit) - delta + e.at;
+            if (ok[i] && e.kind == Sig::Abs32)
+                value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at) - delta;
+            if (ok[i] && e.kind == Sig::Disp32)
+                value[i] = *reinterpret_cast<const uint32_t*>(hit + e.at);
+            if (n == 0) missing = true;
         }
+        if (!missing || attempt >= 10) break;
+        Sleep(500);
+    }
+    for (int i = 0; i < kSignatureCount; ++i) {
+        if (ok[i]) continue;
+        groupOk[kSignatures[i].group] = false;
+        Log("[sig] %s: %s", kSignatures[i].name, matches[i] == 0 ? "no match" : "more than one match");
     }
 
     for (int i = 0; i < kSignatureCount; ++i) {
@@ -2968,8 +3265,12 @@ DWORD WINAPI Init(LPVOID) {
     // can be given the other. Somebody will inevitably install both "to be safe", and two
     // copies patching the same sites means the second one detours our own trampoline. The
     // first instance to get here wins; the other returns before touching anything.
-    if (CreateMutexA(nullptr, TRUE, "isaac-highfps-single-instance") == nullptr ||
-        GetLastError() == ERROR_ALREADY_EXISTS)
+    // Per process: a second game process (one still closing, or the REPENTOGON copy) must
+    // not stop this one from starting.
+    char lockName[64];
+    _snprintf(lockName, sizeof lockName, "isaac-highfps-single-instance-%lu", GetCurrentProcessId());
+    lockName[sizeof lockName - 1] = 0;
+    if (CreateMutexA(nullptr, TRUE, lockName) == nullptr || GetLastError() == ERROR_ALREADY_EXISTS)
         return 0;
 
     if (g_cfg.log) {
@@ -2999,9 +3300,9 @@ DWORD WINAPI Init(LPVOID) {
     g_qpcToSeconds = 1.0 / double(f.QuadPart);
     QueryPerformanceCounter(reinterpret_cast<LARGE_INTEGER*>(&g_qpcStart));
 
-    // Which build loaded us? The PE header is not encrypted (only .text is, and by a stub
-    // that has not run yet), so the TimeDateStamp is readable now and selects the address
-    // set for everything below. Do this BEFORE the g_Manager wait - that read already uses
+    // Which build loaded us? The PE header is never encrypted (on some builds .text is, by a
+    // Steam stub that may not have run yet; 1.9.7.20's is plain), so the TimeDateStamp is
+    // readable now and selects the address set for everything below. Do this BEFORE the g_Manager wait - that read already uses
     // a build-specific address.
     const uint32_t peOff = *reinterpret_cast<uint32_t*>(g_base + 0x3C);
     const uint32_t tds   = *reinterpret_cast<uint32_t*>(g_base + peOff + 8);
@@ -3128,8 +3429,8 @@ DWORD WINAPI Init(LPVOID) {
     }
 
     if (g_cfg.cacheFileProbes)
-        Log(InstallFileCache() ? "file-probe cache installed (_access via import table)"
-                               : "[warn] could not hook _access - file-probe cache off");
+        Log(InstallFileCache() ? "file-probe cache installed"
+                               : "[warn] no real GetFileAttributesExW found - file-probe cache off");
 
     g_status = kStatusActive;
     const bool gate = InstallLuaGate();
@@ -3151,8 +3452,8 @@ DWORD WINAPI Init(LPVOID) {
                 Log("lua overlay armed - mod graphics will be composited onto every frame");
             } else {
                 g_overlayFailed = true;
-                Log("[warn] lua overlay could not install - mod graphics will only appear on "
-                    "real frames (set LuaVanillaCadence=0 if that flickers)");
+                Log("[warn] lua overlay could not install - gate idle, mod callbacks run at "
+                    "the display rate");
             }
         } else {
             // SuppressLuaNow only holds Lua back while the overlay is live, so with it off

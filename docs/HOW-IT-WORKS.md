@@ -11,11 +11,18 @@ Three changes, all applied to the running process in memory. No files are modifi
 ### The frame limiter comes out
 
 `Isaac::IsaacMain` paces every iteration to exactly 1/60 s with a `Sleep` plus a busy-spin. Two
-small patches make the loop skip that and run free.
+small patches make the loop skip that and run free. No constant is changed; two branches are.
 
-One trap here cost us an afternoon: the 1/60 constant is read from three places, not two. The
-third is a watchdog that force-enables the limiter after 31 consecutive fast frames. Patch only
-the two obvious sites and the cap quietly comes back.
+After the render, the loop tests a flag that forces the limiter on (`test bl,bl / jnz`, bytes
+`84 DB 75 10`) and then the vsync flag, whose `jnz` goes straight back to the loop head and so
+skips the pacing. The flag test is replaced with NOPs, and the vsync `jnz` becomes a `jmp` to
+the same loop head. Every iteration then takes the unpaced path. The jump distance is read from
+the game's code, not assumed, so a build whose loop body changed size still patches. The
+window-close check sits before this block, so the game still exits cleanly.
+
+The REPENTOGON copy paces differently, with no vsync test in that loop. There the clamp that
+computes the sleep time and the spin's back-branch are replaced with NOPs, so the loop never
+sleeps and never spins.
 
 ### The logic cadence is pinned
 
@@ -39,8 +46,14 @@ mod overrides that file: one file-system query per mod, under `resources/` and
 per room and most of the hitch. The DLL answers them from memory instead: each folder is listed
 once per session, so "does this folder exist" and "is this file in it" cost one query per folder
 rather than one per file. The cache has no size limit, is shared by every thread, and covers both
-ways the game asks (`GetFileAttributesExW` and `_access`). Resources do not change while the game
-runs; a mod installed or removed meanwhile is picked up at the next start, as in the original game.
+ways the game asks (`GetFileAttributesExW` and `_access`).
+
+Only paths below the game folder with a whole folder named `resources` or `resources-<x>` in
+them are cached. Everything else (`disable.it`, which the Mods menu writes while the game runs,
+`metadata.xml`, the saves under `data/`) always goes to the file system. Since each folder is
+listed once per session, a resource file added or edited while the game runs is not seen until
+the next start. Mod authors working on a mod's graphics should set `CacheFileProbes=0` in
+`isaac-highfps.ini` meanwhile.
 
 ### Menus and room transitions
 
@@ -86,12 +99,36 @@ Each entity's position is written directly, reusing the same backup slot and "pr
 marker the engine uses itself, so the engine's own rollback undoes our work exactly as it would
 undo its own.
 
+A position that changes during a render is not ours to undo, though. Mods move entities from
+render callbacks (Detailed Lemegeton Sprites puts each item icon on its wisp that way), and
+vanilla keeps such a move because its real frames are drawn without a preview. Ours never are,
+so the DLL remembers what each preview left in the position field; whatever differs from that
+at the next preview or at the rollback was moved by someone else. Such an entity is drawn where
+the mod last put it, not slid between its samples: those follow the mod only once per tick, and
+whenever the game draws the entity before the callback that moves it, a slide would lag and
+step. The move made in the frame drawn right after a logic tick becomes the authoritative
+position, as written, as in vanilla. Only for an entity with no velocity: one the engine moves
+itself and a mod pins to a position it stored at the update would otherwise be carried ahead
+each time and creep. The cost: a mod that nudges a still entity a little from every render
+callback moves it once per rendered frame, so faster than at 60.
+
+No frame cap goes below 60, VRR margin included. The engine runs at most one 60 Hz update per
+loop pass, so a cap of 57 would run the game itself at 95% speed.
+
 Everything except the player is interpolated between its previous and current authoritative
 position. Predicting instead is what the engine does for its single half-step, and over 1/60 s
 that's fine. Over a whole tick it isn't: Isaac's AI changes direction constantly, the prediction
 turns out wrong, and the position snaps back when the real tick lands. That snap is visible as
 stutter. The player is the exception and gets extrapolated, because a tick of latency on the
 character you're steering is worse than a little imprecision.
+
+A laser or knife whose parent is a player and that moved with him over the last tick (a
+Brimstone beam, a held knife or club) gets his move instead, so it stays attached rather than
+trailing a tick behind. In a big room the scroll offset moves with the player too, and the drift
+the camera added at the last tick (easing in or out, a room edge) is carried across the frame
+instead of landing as one step. With more than one player (co-op, Jacob and Esau) the camera
+follows a point between them, so the scroll is not tied to any of them: it carries on the
+camera's own last step instead.
 
 We deliberately don't call the engine's own `Interpolate` for these frames. It isn't a pure
 function. `Entity_Tear::Interpolate` alone runs to 2678 bytes, rewrites velocity, forces the
@@ -138,35 +175,53 @@ The DLL publishes these globals into the Lua state:
 ```lua
 HIGH_FPS_NATIVE        -- api version (4); present only while frames are actually being added
 HIGH_FPS_STATUS        -- "starting", "active" or "unsupported" (the DLL does not work with this
-                       -- game version, nothing was patched)
+                       -- game version; the game runs at 60 as usual)
 HIGH_FPS_VERSION       -- the upstream release this build is based on, e.g. "0.15.0"
+HIGH_FPS_BUILD         -- this fork's release, e.g. "1.1.0"; absent before 1.1.0
 HIGH_FPS_RATE          -- frames per second measured over the last second
 HIGH_FPS_INTERMEDIATE  -- true while the frame being rendered is one vanilla never drew
 HIGH_FPS_SETTINGS      -- the stored player settings, "MaxFps=280;Vrr=1;ShowFps=0;LuaOverlay=1;
-                       -- LuaOverlayNow=1" (LuaOverlayNow: whether the overlay runs right now)
+                       -- LuaOverlayNow=1;UpdateNotice=1", one key for each setting this DLL
+                       -- knows (LuaOverlayNow: the LuaOverlay setting this session started
+                       -- with, so a change that needs a restart can be told apart; REPENTOGON
+                       -- or a fault may still keep the overlay off)
 HIGH_FPS_MAXFPS_APPLIED -- the frame cap in force, 0 = none
 ```
 
 `HIGH_FPS_NATIVE` is the one to test if you want to know whether high-FPS rendering is on.
-`HIGH_FPS_STATUS` and `HIGH_FPS_VERSION` are also there when the DLL is loaded but idle.
+`HIGH_FPS_STATUS`, `HIGH_FPS_VERSION` and `HIGH_FPS_BUILD` are also there when the DLL is
+loaded but idle.
 Read them per frame rather than once at load, since they appear on the first dispatch and that
 can land after mods have finished loading.
 
 Two globals go the other way:
 
 ```lua
-HIGH_FPS_MAXFPS = 60   -- a temporary frame cap (0 = none, otherwise 30-1000); not saved.
+HIGH_FPS_MAXFPS = 60   -- a temporary frame cap (0 = none, otherwise 60-1000); not saved.
                        -- Set it back to nil to return to the player's limit.
 HIGH_FPS_SET = "MaxFps=144;Vrr=1;"   -- change and save player settings (MaxFps, Vrr,
-                       -- ShowFps, LuaOverlay); the DLL applies it and sets it back to nil
+                       -- ShowFps, LuaOverlay, UpdateNotice); the DLL applies it and sets it
+                       -- back to nil. Keys it does not know are ignored.
 ```
 
-Both are read about once per 60 Hz frame. The settings page uses `HIGH_FPS_MAXFPS` to hold the
-game at 60 while a mod menu is open, and `HIGH_FPS_SET` for everything on the page. VRR applies
-to either cap. All of these are read and written raw, so a metatable on `_G` is not involved.
+Both are read about once per 60 Hz frame. The settings page uses `HIGH_FPS_SET` for everything
+on the page, and `HIGH_FPS_MAXFPS` to hold the game at 60 while Mod Config Menu or a Dead Sea
+Scrolls menu is open. When such a menu opens it saves the value another mod put there, and puts
+it back when the menu closes (`HIGH_FPS_MENU_CAP` marks that the page holds the cap). So
+`HIGH_FPS_MAXFPS` is safe for other mods to use, except that it reads 60 while a mod menu is
+open. VRR applies to either cap. All of these are read and written raw, so a metatable on `_G` is not involved.
 
-Counting `MC_POST_RENDER` to work out the frame rate does not work here: that callback is
-deliberately held at 60 no matter how fast the game renders. `HIGH_FPS_RATE` exists because a
+The Workshop item updates itself and the DLL does not, so the two can be of different ages. The
+settings page therefore checks no version: an option works if `HIGH_FPS_SETTINGS` carries its
+key and says "unavailable" otherwise, and the rest of the page keeps working. It knows the newest
+DLL release and says so on the page when `HIGH_FPS_BUILD` is older or missing; while
+`UpdateNotice` is on, also for a few seconds at the first run of a launch. A DLL release therefore goes to
+GitHub first and the Workshop item, with its `LATEST_DLL` bumped, after.
+
+Counting `MC_POST_RENDER` to work out the frame rate does not work here: with the overlay on,
+that callback is deliberately held at 60 no matter how fast the game renders. Only per-entity
+render callbacks run on every rendered frame; `MC_POST_RENDER` and the other dispatches from the
+engine into Lua are held to 60. `HIGH_FPS_RATE` exists because a
 mod can no longer measure the rate for itself.
 
 `HIGH_FPS_INTERMEDIATE` is for callbacks that do run per rendered frame (the per-entity render
@@ -178,9 +233,19 @@ The DLL already does this for the two input edge functions: `Input.IsActionTrigg
 on every frame rendered before the next poll. Held state (`IsActionPressed`,
 `IsButtonPressed`) is untouched.
 
+`HIGH_FPS_INTERMEDIATE` is refreshed only by the game's own dispatches into Lua. On the
+REPENTOGON copy, callbacks that REPENTOGON fires itself may read a stale value.
+
+What `MC_POST_RENDER` draws (the overlay layer) is drawn once per real frame and shown unchanged
+on the frames in between. Anything placed at an entity's position from there (health bars,
+damage numbers, name tags) trails a moving entity by up to 1/60 s. *Mod graphics: compatible*
+removes that. For entity-anchored graphics, draw from the per-entity render
+callbacks (`MC_POST_NPC_RENDER`, `MC_POST_PLAYER_RENDER`, ...) instead: they run on every
+rendered frame, at the interpolated positions.
+
 ## Developer switches
 
-Besides the four player settings, `isaac-highfps.ini` next to the DLL accepts these keys in
+Besides the five player settings, `isaac-highfps.ini` next to the DLL accepts these keys in
 its `[highfps]` section. None of them is meant for players; they exist to narrow a problem
 down. Defaults in brackets.
 
@@ -193,7 +258,7 @@ down. Defaults in brackets.
 | `InputEdgeGate` [1] | 0 leaves `IsActionTriggered`/`IsButtonTriggered` alone |
 | `RayCadence` [1] | 0 lets the stage light rays pulse at the display rate |
 | `SceneMotion` [1] | 0 leaves the room slide and the menu camera at engine cadence |
-| `CacheFileProbes` [1] | 0 sends every resource lookup to the file system |
+| `CacheFileProbes` [1] | 0 sends every resource lookup to the file system; use it while editing a mod's graphics, since cached folders are listed once per session |
 | `Log` [1] | 0 writes no log |
 | `Profile` [0] | 1 samples the game thread and dumps the hottest addresses after each hitch |
 | `Diag` [0] | 1 dumps per-frame render state into the log; writes a lot |
@@ -209,7 +274,10 @@ against that build.
 On any other build it looks the addresses up by signature. A signature is a short run of bytes
 from the game's code, with the parts masked that change when code moves. Each one has to match
 exactly once in the code section. A data address or a struct offset is read out of the matching
-instruction, and it is read at two unrelated places that have to give the same value. The struct
+instruction. Most are read at two unrelated places that have to give the same value; the rest
+come from a single long pattern that must match exactly once. The Steam stub may still be
+decrypting the code section on some builds when the DLL starts, so a pattern with no match is
+retried for about 5 seconds before it counts as missing. The struct
 offsets the mod relies on are fixed bytes of the patterns, so a changed layout makes a pattern
 miss instead of resolving to something wrong.
 
@@ -226,14 +294,17 @@ lookup on a known Steam build and logs how the result compares with the built-in
 Every patch site is compared against its expected bytes before anything is written, and the
 comparison accounts for ASLR relocation. The update wrapper's prologue contains an absolute
 address that the loader rewrites, so a naive comparison against the on-disk bytes fails on every
-single launch. If any site doesn't match, nothing is patched and the game runs normally.
+single launch. If a site doesn't match, that patch is not made.
 
 The hooks go in in an order that a partial failure can't break: cadence hook first, limiter only
 once that's live. Doing it the other way round, which is what happened during development, hands
-you a game running at triple speed.
+you a game running at triple speed. If the cadence hook goes in and a later patch (the limiter)
+fails, the status is "unsupported" and the game runs at 60 as usual, but the cadence hook stays
+in.
 
-The per-frame work sits inside an exception handler. A fault there disables intermediate frames
-and writes a log line instead of taking the game down.
+The per-frame work sits inside an exception handler. A fault in the interpolation code switches
+interpolated positions off and writes a log line instead of taking the game down. Frames are
+still rendered; the frames in between repeat the last real positions.
 
 ## Why v0.13.0 and older break the REPENTOGON launcher
 
@@ -259,11 +330,9 @@ fixes it; the main-folder install is unaffected either way.
 
 ## Testing
 
-`mods/fps-probe` is a tiny Lua mod that logs the real callback rates. The invariant that matters:
+The probe mod used during development is not shipped. Any small mod that counts its callbacks
+per second will do. The invariant that matters: `MC_POST_UPDATE` has to stay at 30/s no matter
+how high the frame rate goes. If it doesn't, game speed has changed and something is wrong.
 
-```
-[FPSProbe] update=30/s render=180/s
-```
-
-`update` has to stay at 30/s no matter how high `render` goes. If it doesn't, game speed has
-changed and something is wrong.
+`MC_POST_RENDER` reads 60/s with the overlay on; it reaches the display rate only with *Mod
+graphics: compatible* or on the REPENTOGON copy. `HIGH_FPS_RATE` is the number to compare.
