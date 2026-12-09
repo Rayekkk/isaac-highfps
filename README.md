@@ -13,12 +13,35 @@
 **Repentance+ at your monitor's refresh rate: 120, 144, 240 Hz or more.**<br>
 Real in-between frames, and the game speed, timing and seeds stay exactly as they are. Works with the vanilla game and with REPENTOGON, with settings in the game.
 
-[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works)
+[What's different](#whats-different-from-the-original) · [Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Settings](#settings) · [Troubleshooting](#troubleshooting) · [How it works](#how-it-works)
 
 </div>
 
 > [!IMPORTANT]
-> **This is a fork** of [hunchcldev/isaac-highfps](https://github.com/hunchcldev/isaac-highfps), maintained separately by Rayek. The high-FPS engine (the uncapped loop, the interpolation, the Lua gate and overlay) is hunchcldev's work, with the room-transition smoothing contributed by SachaMarino.
+> **This is a fork** of [hunchcldev/isaac-highfps](https://github.com/hunchcldev/isaac-highfps), maintained separately by Rayek. The high-FPS engine (the uncapped loop, the interpolation, the Lua gate and overlay) is hunchcldev's work, with the room-transition smoothing contributed by SachaMarino. This fork changes a lot around it, see [what is different](#whats-different-from-the-original).
+
+---
+
+## What's different from the original
+
+The original proved the idea; this fork keeps its engine and builds on it. The full list is in the [changelog](CHANGELOG.md).
+
+**New**
+- **Settings in the game.** A Mod Config Menu page (frame limit, G-Sync / FreeSync / VRR, FPS counter, mod graphics, update notices) instead of an ini file, stored once for every save slot.
+- **REPENTOGON.** A released DLL that works inside the REPENTOGON launcher's copy of the game: stable 1.1.x, and Project Babylon as a preview.
+- **Update notice.** The settings page tells you when a newer DLL is out.
+
+**Smoother**
+- **Shorter hitches** entering a room: a file cache that never loses entries, and no burst of catch-up updates after a stall.
+- **Beams, Mom's Knife and the Forgotten's club** move with the player instead of trailing a tick behind.
+- **Big-room backgrounds and co-op scrolling** no longer bounce or judder.
+- **Entities a mod moves** from a render callback stay where the mod put them.
+
+**Fixed**
+- Text in mod menus was see-through.
+- Mod Config Menu and Dead Sea Scrolls menus scrolled several entries per key press.
+- A frame cap below 60 slowed the game itself, for example the 60 limit with VRR on.
+- A rare crash on startup, a Lua panic with mods that make `_G` strict, settings lost when the game folder had non-ASCII characters, and a second game process stopping the DLL from starting.
 
 ---
 
