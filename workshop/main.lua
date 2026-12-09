@@ -19,7 +19,7 @@ local LIMITS = { 0, 60, 90, 120, 144, 240, 280 }  -- 0 = no limit
 
 -- The newest DLL release. Bump it in the same change that releases a DLL, and upload this
 -- item only after the release is on GitHub, or the notice points at nothing.
-local LATEST_DLL = "1.1.0"
+local LATEST_DLL = "1.2.0"
 local RELEASES = "github.com/Rayekkk/isaac-highfps"
 local NOTICE_MS = 8000
 

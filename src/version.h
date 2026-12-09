@@ -6,5 +6,5 @@
 // release instead of reporting an unknown version. HIGHFPS_VERSION goes out as HIGH_FPS_BUILD,
 // which the Workshop item compares with the newest release it knows of.
 #pragma once
-#define HIGHFPS_VERSION "1.1.0"
+#define HIGHFPS_VERSION "1.2.0"
 #define HIGHFPS_UPSTREAM_VERSION "0.15.0"

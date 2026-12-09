@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.2.0
+
+**REPENTOGON, stable and Project Babylon.** The DLL works with the REPENTOGON launcher's copy of
+the game in both of its generations. The README now has separate install steps for the vanilla
+game and for REPENTOGON.
+
+- **REPENTOGON 1.1.x (stable).** Checked with 1.1.3a: the launcher's copy of the game is the
+  1.9.7.12 build this DLL already knew, and the settings page, the frame limits and the input
+  gate work there as before. Nothing changed for it.
+- **Project Babylon (REPENTOGON 2.x), preview.** Babylon replaces the game's Lua with LuaJIT.
+  The DLL now recognises that runtime and reads and writes its Lua globals the way that fork
+  expects them (its globals sit at pseudo-index -1002001). Without this, the game crashed
+  while Mod Config Menu loaded. Tried with a development build of Babylon from 8 December 2026
+  (commit f095e3b): the settings page, frame limits and input gate work, with no crash or
+  warning in the log. Babylon is not officially released, so it may stop working when it is;
+  see the README.
+- The log line `[lua] runtime ABI:` says whether the DLL found Lua 5.3/5.4 or LuaJIT. On the
+  LuaJIT path an access violation now writes the faulting module and the call chain to the log
+  as `[crash]` lines.
+
+The settings page of the Workshop item now treats 1.2.0 as the newest DLL, so players with an
+older one see the update notice.
+
 ## v1.1.0
 
 **Update notice.** The Workshop item updates itself and the DLL does not. The DLL now publishes

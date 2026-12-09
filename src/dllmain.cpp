@@ -2551,7 +2551,50 @@ LuaCallkFn   g_realCallk  = nullptr;
 constexpr int kLuaRegistryIndex = -1001000;
 constexpr long long kLuaRidxGlobals = 2;
 
+// REPENTOGON 2.x ("Project Babylon") swaps the game's Lua for LuaJIT, built under the same
+// file name, with the Lua 5.1 stack ABI: no registry slot for the globals (they live at the
+// pseudo-index LUA_GLOBALSINDEX) and lua_rawget returns nothing. Using the 5.3 slot there
+// would read a bogus "globals table" and fault, so that runtime gets its own path.
+// shortcut: detected by the luaJIT_setmode export; checked against Babylon CI build f095e3b.
+using LuaTypeFn = int(__cdecl*)(void*, int);
+LuaTypeFn g_luaType = nullptr;
+bool g_luaJit = false;
+// REPENTOGON's LuaJIT fork renumbers the pseudo-indices to match what the game was built
+// against (REGISTRYINDEX -1001000), so GLOBALSINDEX is -1002001, not stock LuaJIT's -10002.
+constexpr int kLuaGlobalsIndex51 = -1002001;
+
+// Diagnostic for the LuaJIT path: on an access violation, log where it happened and which
+// modules the words on the stack point into, so the faulting call chain can be read from the log.
+static void LogAddr(const char* tag, DWORD_PTR a) {
+    HMODULE m = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)a, &m) && m) {
+        GetModuleFileNameA(m, name, MAX_PATH);
+        const char* b = strrchr(name, '\\');
+        Log("[crash] %s %s+0x%X", tag, b ? b + 1 : name, (unsigned)(a - (DWORD_PTR)m));
+    }
+}
+static LONG CALLBACK CrashProbe(EXCEPTION_POINTERS* e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    Log("[crash] access violation at %p, address touched %p", e->ExceptionRecord->ExceptionAddress,
+        (void*)e->ExceptionRecord->ExceptionInformation[1]);
+    LogAddr("eip", (DWORD_PTR)e->ExceptionRecord->ExceptionAddress);
+    const DWORD_PTR* sp = reinterpret_cast<const DWORD_PTR*>(e->ContextRecord->Esp);
+    for (int i = 0, shown = 0; i < 96 && shown < 14; ++i) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(sp + i, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) break;
+        MEMORY_BASIC_INFORMATION cm;
+        if (VirtualQuery((void*)sp[i], &cm, sizeof cm) && cm.State == MEM_COMMIT &&
+            (cm.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+            LogAddr("stack", sp[i]); ++shown;
+        }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 bool RawGlobals() {
+    if (g_luaJit) return g_luaType && g_luaRawGet && g_luaRawSet && g_luaPushValue && g_luaPushStr;
     return g_luaRawGetI && g_luaRawGet && g_luaRawSet && g_luaPushValue && g_luaPushStr;
 }
 
@@ -2559,6 +2602,11 @@ bool RawGlobals() {
 // type. Callers restore the stack top afterwards, as they always did.
 int GetGlobal(void* L, const char* name) {
     if (!RawGlobals()) return g_luaGetGlobal ? g_luaGetGlobal(L, name) : 0;   // 0: nil
+    if (g_luaJit) {
+        g_luaPushStr(L, name);
+        g_luaRawGet(L, kLuaGlobalsIndex51);
+        return g_luaType(L, -1);
+    }
     g_luaRawGetI(L, kLuaRegistryIndex, kLuaRidxGlobals);
     g_luaPushStr(L, name);
     return g_luaRawGet(L, -2);
@@ -2568,6 +2616,13 @@ int GetGlobal(void* L, const char* name) {
 void SetGlobal(void* L, const char* name) {
     if (!RawGlobals()) {
         if (g_luaSetGlobal) g_luaSetGlobal(L, name); else g_luaSettop(L, -2);
+        return;
+    }
+    if (g_luaJit) {
+        g_luaPushStr(L, name);                                  // v k
+        g_luaPushValue(L, -2);                                  // v k v
+        g_luaRawSet(L, kLuaGlobalsIndex51);                     // v
+        g_luaSettop(L, -2);                                     // -
         return;
     }
     g_luaRawGetI(L, kLuaRegistryIndex, kLuaRidxGlobals);   // v G
@@ -2971,6 +3026,11 @@ bool AdoptLuaRuntime() {
     g_luaRawGet    = reinterpret_cast<LuaRawGetFn   >(GetProcAddress(rt, "lua_rawget"));
     g_luaRawSet    = reinterpret_cast<LuaRawSetFn   >(GetProcAddress(rt, "lua_rawset"));
     g_luaPushValue = reinterpret_cast<LuaPushValueFn>(GetProcAddress(rt, "lua_pushvalue"));
+    g_luaType      = reinterpret_cast<LuaTypeFn     >(GetProcAddress(rt, "lua_type"));
+    g_luaJit       = GetProcAddress(rt, "luaJIT_setmode") != nullptr;
+    Log("[lua] runtime ABI: %s", g_luaJit ? "LuaJIT (Lua 5.1 stack)" : "Lua 5.3/5.4");
+    static bool probeSet = false;
+    if (g_luaJit && !probeSet) { probeSet = true; AddVectoredExceptionHandler(1, CrashProbe); }
     if (!RawGlobals())
         Log("[warn] raw table access missing - our globals go through _G's metatable");
     if (!g_luaPushBool || !g_luaToBool || !g_luaLoadStr)

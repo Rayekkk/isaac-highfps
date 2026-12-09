@@ -45,7 +45,7 @@ def clamp(v):
 
 class FakeDll:
     """Mirrors PollSettings/ApplySettingsRequest/CapFor in dllmain.cpp."""
-    def __init__(self, lua, stored=None, overlay_now=1, native=4, build='1.1.0', keys=None):
+    def __init__(self, lua, stored=None, overlay_now=1, native=4, build='1.2.0', keys=None):
         self.lua = lua
         self.stored = dict(MaxFps=0, Vrr=0, ShowFps=0, LuaOverlay=1, UpdateNotice=1)
         self.stored.update(stored or {})
@@ -243,7 +243,7 @@ def start_run(lua, dll=None, at=0):
     frame(lua, dll)
     return [t for t in lua.globals().TEXT.values()]
 
-UPDATE = 'DLL update available: 1.1.0'
+UPDATE = 'DLL update available: 1.2.0'
 SITE = 'github.com/Rayekkk/isaac-highfps'
 
 lua = fresh(); dll = FakeDll(lua); frame(lua, dll)
@@ -287,12 +287,12 @@ setting(lua, 5).OnChange(False); frame(lua, dll)
 check('switched off mid-notice: notice gone', len(lua.globals().TEXT) == 0)
 
 # a newer DLL than this item knows, with a setting it does not know
-lua = fresh(); dll = FakeDll(lua, build='1.1.10', stored={'Future': 1}); frame(lua, dll)
+lua = fresh(); dll = FakeDll(lua, build='1.2.10', stored={'Future': 1}); frame(lua, dll)
 check('newer DLL: no notice', lines(lua) == ('', '') and start_run(lua, dll) == [])
 setting(lua, 2).OnChange(True); frame(lua, dll)
 check('newer DLL: settings still work', dll.stored['Vrr'] == 1 and dll.stored['Future'] == 1)
 lua = fresh(); dll = FakeDll(lua, build='1.0.0.1'); frame(lua, dll)
-check('version compare is numeric: 1.0.0.1 < 1.1.0', lines(lua)[0].startswith(UPDATE))
+check('version compare is numeric: 1.0.0.1 < 1.2.0', lines(lua)[0].startswith(UPDATE))
 
 # no DLL: no notice, options say so
 lua = fresh()

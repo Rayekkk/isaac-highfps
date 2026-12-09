@@ -21,12 +21,13 @@ The status line at the bottom of the page tells you whether the DLL is installed
 
 [b]Requirements[/b]
 [list]
-[*][url=https://github.com/Rayekkk/isaac-highfps/releases/latest]High FPS DLL[/url], winmm.dll next to isaac-ng.exe. A DLL from before 1.0.0, or the original DLL, shows &quot;High FPS DLL is too old for this menu&quot;; 1.0.0 shows that an update is available.
+[*][url=https://github.com/Rayekkk/isaac-highfps/releases/latest]High FPS DLL[/url] 1.2.0 or newer, winmm.dll next to isaac-ng.exe. A DLL from before 1.0.0, or the original DLL, shows &quot;High FPS DLL is too old for this menu&quot;; an older one shows that an update is available.
+[*]With REPENTOGON, the DLL goes in the Repentogon folder of the game, next to the isaac-ng.exe that the REPENTOGON launcher starts. Stable REPENTOGON 1.1.x is supported. Project Babylon (REPENTOGON 2.x) works as a preview: it has not been officially released, so there is no guarantee it keeps working.
 [*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=3701683951]Mod Config Menu - Impure[/url]
 [/list]
 
 Based on High FPS by hunchcldev ([url=https://github.com/hunchcldev/isaac-highfps]isaac-highfps[/url]).</description>
-    <version>2.1</version>
+    <version>2.3</version>
     <visibility>Public</visibility>
     <tag id="Lua"/>
     <tag id="Tweaks"/>
