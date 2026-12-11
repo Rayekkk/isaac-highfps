@@ -27,7 +27,7 @@
 - **[REPENTOGON](docs/GUIDE.md#repentogon-and-project-babylon):** stable 1.1.x, and Project Babylon as a preview.
 - **[Update notice](docs/GUIDE.md#updates):** the settings page says when a newer version is out.
 
-No game file is changed. On a game version it does not know, the mod does nothing and the game runs at 60 as usual.
+No game file is changed. If a game update changes the code the mod relies on, the mod does nothing and the game runs at 60 as usual.
 
 ## Requirements
 
