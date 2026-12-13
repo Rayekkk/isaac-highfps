@@ -11,7 +11,7 @@
 
 **High FPS for The Binding of Isaac: Repentance+.** The game runs at 120, 144, 240 Hz or more, with real in-between frames. Game speed, timing and seeds stay the same. Works with the vanilla game and with REPENTOGON.
 
-[Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Common problems](#common-problems) · **[Full guide](docs/GUIDE.md)**
+[Features](#features) · [Requirements](#requirements) · [Compatibility](#compatibility) · [Installation](#installation) · [Quick start](#quick-start) · [Common problems](#common-problems) · [Documentation](#documentation)
 
 </div>
 
@@ -20,12 +20,15 @@
 
 ## Features
 
-- **Any refresh rate:** real in-between frames, up to your monitor's rate or a limit you choose. The game's logic keeps its 60 updates a second.
-- **[Settings in the game](docs/GUIDE.md#settings):** frame limit, G-Sync / FreeSync / VRR and an FPS counter, on a Mod Config Menu page.
-- **[Shorter hitches](docs/GUIDE.md#whats-different-from-the-original):** when you enter a room, also with many mods.
-- **Menus at normal speed:** Mod Config Menu and Dead Sea Scrolls menus scroll one entry per key press.
-- **[REPENTOGON](docs/GUIDE.md#repentogon-and-project-babylon):** stable 1.1.x, and Project Babylon as a preview.
-- **[Update notice](docs/GUIDE.md#updates):** the settings page says when a newer version is out.
+| Feature | What you can do |
+|---|---|
+| **[Any refresh rate](docs/GUIDE.md#how-it-works)** | Play with real in-between frames, up to your monitor's rate or a limit you choose. The game's logic keeps its 60 updates a second, so timing and seeds stay the same |
+| **[Settings in the game](docs/GUIDE.md#settings)** | Set the frame limit, G-Sync / FreeSync / VRR, an FPS counter and the mod graphics mode on a Mod Config Menu page, once for every save slot |
+| **[Shorter hitches](docs/GUIDE.md#whats-different-from-the-original)** | Enter rooms with shorter hitches, also with many mods |
+| **[Menus at normal speed](docs/GUIDE.md#whats-different-from-the-original)** | Scroll Mod Config Menu and Dead Sea Scrolls menus one entry per key press at any frame rate |
+| **[REPENTOGON](docs/GUIDE.md#repentogon-and-project-babylon)** | Use it with the stable REPENTOGON 1.1.x, and with Project Babylon as a preview |
+| **[Steam Deck and Linux](docs/GUIDE.md#steam-deck-and-linux)** | Run it under Proton with one launch option |
+| **[Update notice](docs/GUIDE.md#updates)** | See on the settings page when a newer DLL is out |
 
 No game file is changed. If a game update changes the code the mod relies on, the mod does nothing and the game runs at 60 as usual.
 
@@ -40,6 +43,24 @@ No game file is changed. If a game update changes the code the mod relies on, th
 | **REPENTOGON** | Optional: 1.1.x, tested with 1.1.3a |
 
 Not checked by me: co-op. Project Babylon works now, but it has not been officially released and [may stop working](docs/GUIDE.md#repentogon-and-project-babylon).
+
+## Compatibility
+
+| Feature | Vanilla game | REPENTOGON 1.1.x | Project Babylon |
+|---|:---:|:---:|:---:|
+| High FPS, frame limit | ✅ | ✅ | ⚠️ ¹ |
+| Settings page in the game | ✅ | ✅ | ⚠️ ¹ |
+| Menus at normal speed | ✅ | ✅ | ⚠️ ¹ |
+| *Mod graphics: smooth* | ✅ | ❌ ² | ❌ ² |
+
+✅ supported · ⚠️ beta, not tested there · ➖ not needed there · ❌ not supported yet
+
+¹ A preview: tried with a development build of 8 December 2026. Babylon is not released and may stop working.
+² On the REPENTOGON copy of the game, other mods' drawing code runs at the display rate.
+
+Windows and Proton work the same, apart from one [launch option](docs/GUIDE.md#steam-deck-and-linux).
+
+Every condition and version: [REPENTOGON and Project Babylon in the guide](docs/GUIDE.md#repentogon-and-project-babylon).
 
 ## Installation
 
@@ -81,6 +102,14 @@ Menus and pauses run at 60, as in the original game.
 | The download is blocked or the file disappears | Your antivirus stepped in. It is a [false positive](docs/GUIDE.md#antivirus-warnings) |
 
 More answers are in the [full guide](docs/GUIDE.md#troubleshooting). Still stuck? [Open an issue](https://github.com/Rayekkk/isaac-highfps/issues) and attach `%TEMP%\isaac-highfps.log`.
+
+## Documentation
+
+- [Guide](docs/GUIDE.md): [settings](docs/GUIDE.md#settings), [REPENTOGON and Project Babylon](docs/GUIDE.md#repentogon-and-project-babylon), [Steam Deck and Linux](docs/GUIDE.md#steam-deck-and-linux)
+- [Troubleshooting](docs/GUIDE.md#troubleshooting): every message, [the second DLL name](docs/GUIDE.md#if-windows-does-not-load-the-dll) and [antivirus warnings](docs/GUIDE.md#antivirus-warnings)
+- [What's different from the original](docs/GUIDE.md#whats-different-from-the-original) and [what was tested](docs/GUIDE.md#what-was-tested)
+- [How it works](docs/HOW-IT-WORKS.md): the patches, mod compatibility, game versions, safety and notes for mod authors
+- [Building from source](docs/GUIDE.md#development), [changelog](CHANGELOG.md)
 
 ## AI disclosure
 
