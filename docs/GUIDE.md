@@ -40,7 +40,7 @@ The original proved the idea; this fork keeps its engine and builds on it. The f
 
 | Requirement | Details |
 |---|---|
-| Game | The Binding of Isaac: Repentance+ on Steam, up to date (v1.9.7.20); v1.9.7.19 and v1.9.7.17 work too. On an unknown newer version the DLL does nothing if the game's code changed |
+| Game | The Binding of Isaac: Repentance+ on Steam, up to date (v1.9.7.22); v1.9.7.20, v1.9.7.19 and v1.9.7.17 work too. On an unknown newer version the DLL does nothing if the game's code changed |
 | REPENTOGON (optional) | Stable 1.1.x, or Project Babylon as a preview, started through the REPENTOGON launcher |
 | System | Windows, or Steam Deck / Linux with Proton |
 | Display | One that runs above 60 Hz |
@@ -65,7 +65,7 @@ Menus and pauses run at 60, as in the original game, and so does the game while 
 The REPENTOGON launcher does not run the Steam executable. It keeps its own copy of the game in a `Repentogon` subfolder and starts that, so the DLL goes there instead.
 
 1. Start the game once through the REPENTOGON launcher, so that the `Repentogon` folder exists. Close the game.
-2. Download `winmm.dll` from [Releases](https://github.com/Rayekkk/isaac-highfps/releases/latest) (1.2.0 or newer) and copy it to `The Binding of Isaac Rebirth\Repentogon\winmm.dll`. Use `winmm.dll`, not the `dbghelp.dll` alternative.
+2. Download `winmm.dll` from [Releases](https://github.com/Rayekkk/isaac-highfps/releases/latest) (1.2.1 or newer) and copy it to `The Binding of Isaac Rebirth\Repentogon\winmm.dll`. Use `winmm.dll`, not the `dbghelp.dll` alternative.
 3. Subscribe to the [High FPS - Settings](https://steamcommunity.com/sharedfiles/filedetails/?id=3851316734) Workshop item and start the game through the launcher.
 
 The vanilla and the REPENTOGON copy can both have the DLL. Each keeps its own `isaac-highfps.ini`, so their settings are separate. On the REPENTOGON copy smooth mod graphics are not available, and other mods' drawing code runs at the display rate.

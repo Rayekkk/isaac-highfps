@@ -176,8 +176,8 @@ The DLL publishes these globals into the Lua state:
 HIGH_FPS_NATIVE        -- api version (4); present only while frames are actually being added
 HIGH_FPS_STATUS        -- "starting", "active" or "unsupported" (the DLL does not work with this
                        -- game version; the game runs at 60 as usual)
-HIGH_FPS_VERSION       -- the upstream release this build is based on, e.g. "0.15.0"
-HIGH_FPS_BUILD         -- this fork's release, e.g. "1.1.0"; absent before 1.1.0
+HIGH_FPS_VERSION       -- the upstream release this build is based on, e.g. "0.15.1"
+HIGH_FPS_BUILD         -- this fork's release, e.g. "1.2.1"; absent before 1.1.0
 HIGH_FPS_RATE          -- frames per second measured over the last second
 HIGH_FPS_INTERMEDIATE  -- true while the frame being rendered is one vanilla never drew
 HIGH_FPS_SETTINGS      -- the stored player settings, "MaxFps=280;Vrr=1;ShowFps=0;LuaOverlay=1;
@@ -272,19 +272,22 @@ from the executable's header. For the builds it knows it uses an address set tha
 against that build.
 
 On any other build it looks the addresses up by signature. A signature is a short run of bytes
-from the game's code, with the parts masked that change when code moves. Each one has to match
-exactly once in the code section. A data address or a struct offset is read out of the matching
-instruction. Most are read at two unrelated places that have to give the same value; the rest
-come from a single long pattern that must match exactly once. The Steam stub may still be
-decrypting the code section on some builds when the DLL starts, so a pattern with no match is
-retried for about 5 seconds before it counts as missing. The struct
-offsets the mod relies on are fixed bytes of the patterns, so a changed layout makes a pattern
-miss instead of resolving to something wrong.
+from the game's code, with the parts masked that change when code moves: absolute addresses
+and jump distances. No signature spans the padding the compiler puts in front of a loop. A
+signature counts when it matches exactly once in the code section. A data address or a struct
+offset is read out of the matching instruction, at three unrelated places. Two of them have to
+match and all that match have to give the same value, so the compiler may rearrange one place
+in an update without the value being lost. The struct offsets the mod relies on are fixed bytes
+of separate patterns that have to be present, so a changed layout switches the group off instead
+of resolving to something wrong. The Steam stub may still be decrypting the code section on some builds
+when the DLL starts, so a pattern with no match is retried for about 5 seconds before it counts
+as missing.
 
 The signatures come in four groups. Without the core group (update wrapper, limiter, tick
 counters) nothing is patched and `HIGH_FPS_STATUS` reads "unsupported". Without the overlay
 group the mod runs with the overlay off. Without the group for the room slide or the one for the
-stage light rays, only that feature is off. The log names every signature that did not resolve.
+stage light rays, only that feature is off. The log names every signature that did not match
+and every value that could not be resolved.
 
 The REPENTOGON copy always uses its built-in set. The `UseSignatures` switch forces the
 lookup on a known Steam build and logs how the result compares with the built-in set.

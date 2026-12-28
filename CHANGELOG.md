@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.2.1
+
+**The Steam build v1.9.7.22 (J527) is supported.** With 1.2.0 the game ran at 60 on it: two
+offsets the DLL reads had moved, the signature lookup missed two required values, and the DLL
+left the game alone. This release takes in upstream v0.15.1, which has the addresses for the
+new build. The older Steam builds and the REPENTOGON copy (v1.9.7.12) use the same addresses
+as before.
+
+**Changed**
+- The signature lookup for unknown builds copes better with small changes in a game update.
+  Data addresses and struct offsets are read at three places instead of two; two have to match
+  and all that match have to agree. Short jump distances are left open. A pattern with no match
+  is still retried for about 5 seconds.
+- `HIGH_FPS_VERSION` is now `0.15.1`. The Workshop item treats 1.2.1 as the newest DLL, so
+  players with an older one see the update notice.
+
 ## v1.2.0
 
 **Project Babylon (preview).** The DLL now works with Project Babylon, the rewrite of REPENTOGON

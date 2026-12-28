@@ -6,7 +6,7 @@
 [![Downloads](https://img.shields.io/github/downloads/Rayekkk/isaac-highfps/total?label=downloads&style=flat-square&logoColor=white&color=15803D&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTkgMmg2djhoNWwtOCA4LTgtOGg1ek0zIDIwaDE4djJIM3oiLz48L3N2Zz4%3D)](https://github.com/Rayekkk/isaac-highfps/releases)
 [![Last commit](https://img.shields.io/github/last-commit/Rayekkk/isaac-highfps?label=last%20commit&style=flat-square&logoColor=white&logo=git&color=0969DA)](https://github.com/Rayekkk/isaac-highfps/commits/main)
 [![License](https://img.shields.io/github/license/Rayekkk/isaac-highfps?label=license&style=flat-square&logoColor=white&logo=opensourceinitiative&color=9A6700)](LICENSE)<br>
-[![Game](https://img.shields.io/badge/game-Repentance%2B_v1.9.7.20-6E40C9?style=flat-square&logoColor=white&logo=steam)](#requirements)
+[![Game](https://img.shields.io/badge/game-Repentance%2B_v1.9.7.22-6E40C9?style=flat-square&logoColor=white&logo=steam)](#requirements)
 [![Platform](https://img.shields.io/badge/platform-Windows_%7C_Proton-0E7490?style=flat-square)](#requirements)
 
 **High FPS for The Binding of Isaac: Repentance+.** The game runs at 120, 144, 240 Hz or more, with real in-between frames. Game speed, timing and seeds stay the same. Works with the vanilla game and with REPENTOGON.
@@ -36,7 +36,7 @@ No game file is changed. If a game update changes the code the mod relies on, th
 
 | Requirement | Details |
 |---|---|
-| **Game** | The Binding of Isaac: Repentance+ on Steam, v1.9.7.20. Versions 1.9.7.19 and 1.9.7.17 work too |
+| **Game** | The Binding of Isaac: Repentance+ on Steam, v1.9.7.22. Versions 1.9.7.20, 1.9.7.19 and 1.9.7.17 work too |
 | **System** | Windows, or Steam Deck and Linux with Proton |
 | **Display** | One that runs above 60 Hz |
 | **Settings page** | [Mod Config Menu - Impure](https://steamcommunity.com/sharedfiles/filedetails/?id=3701683951) |
