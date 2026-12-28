@@ -143,6 +143,8 @@ The Deck's LCD runs at 60 Hz, so there is nothing to gain there. It helps on the
 
 ## What was tested
 
+I tested version 1.2.1 in the game on Windows, with the vanilla game v1.9.7.22.
+
 I tested version 1.2.0 in the game on Windows and on Linux with Proton, with the vanilla game, with REPENTOGON
 1.1.3a and with a development build of Project Babylon from 8 December 2026.
 
